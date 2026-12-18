@@ -16,3 +16,10 @@ test('builds http Android intent URLs for non-https downloads', () => {
         'intent://example.com/file.zip#Intent;scheme=http;package=com.dv.adm;type=*/*;action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;end',
     );
 });
+
+test('builds https Android intent URLs for Mister Download Manager', () => {
+    assert.equal(
+        buildIntentUrl('https://example.com/archive.zip', 'com.misterdownloadmanager.android'),
+        'intent://example.com/archive.zip#Intent;scheme=https;package=com.misterdownloadmanager.android;type=*/*;action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;end',
+    );
+});

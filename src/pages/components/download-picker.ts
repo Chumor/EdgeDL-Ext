@@ -35,6 +35,7 @@ const DOWNLOADER_OPTIONS: DownloaderOption[] = [
     { icon: downloaderIcons.ADM, label: 'ADM', packageName: DOWNLOADERS.ADM },
     { icon: downloaderIcons.ABDM, label: 'ABDM', packageName: DOWNLOADERS.ABDM },
     { icon: downloaderIcons.FDM, label: 'FDM', packageName: DOWNLOADERS.FDM },
+    { icon: downloaderIcons.MDM, label: 'MDM', packageName: DOWNLOADERS.MDM },
     { icon: downloaderIcons.ARIA2, label: 'Aria2 RPC', packageName: ARIA2_DOWNLOADER_VALUE },
     { icon: downloaderIcons.EDGE, label: 'Edge', packageName: EDGE_DOWNLOADER_VALUE },
 ];

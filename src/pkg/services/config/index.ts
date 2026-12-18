@@ -13,6 +13,7 @@ export const DOWNLOADERS = {
     ADM: 'com.dv.adm',
     ABDM: 'com.abdownloadmanager',
     FDM: 'org.freedownloadmanager.fdm',
+    MDM: 'com.misterdownloadmanager.android',
 };
 
 export const EDGE_DOWNLOADER_VALUE = 'edge';

@@ -18,4 +18,5 @@ export const downloaderIcons = {
     FDM: getIconUrl('assets/downloader-icons/fdm.svg'),
     IDM: getIconUrl('assets/downloader-icons/idm.svg'),
     IDM_PLUS: getIconUrl('assets/downloader-icons/idm-plus.svg'),
+    MDM: getIconUrl('assets/downloader-icons/mdm.svg'),
 };
