@@ -14,7 +14,7 @@
 ## 核心能力
 
 - **下载接管：** 根据配置将下载请求交给受支持的外部下载管理器，或保留由 Edge 自行处理。
-- **下载器支持：** 支持 1DM、1DM+、ADM、ABDM、FDM 和 aria2 RPC。
+- **下载器支持：** 支持 1DM、1DM+、ADM、ABDM、FDM、MDM（Mister Download Manager）和 aria2 RPC。
 - **处理策略：**
   - **默认处理方式：** 为下载请求指定默认的处理目标。
   - **下载时询问：** 每次下载前选择外部下载器或交给 Edge。
@@ -33,6 +33,7 @@
 | ADM | `com.dv.adm` |
 | ABDM | `com.abdownloadmanager` |
 | FDM | `org.freedownloadmanager.fdm` |
+| MDM | `com.misterdownloadmanager.android` |
 | Aria2 RPC | 通过 `aria2.addUri` 使用 aria2 RPC |
 | Edge | 不接管下载，由 Microsoft Edge 自行处理 |
 

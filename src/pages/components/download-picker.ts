@@ -35,6 +35,7 @@ const DOWNLOADER_OPTIONS: DownloaderOption[] = [
     { icon: downloaderIcons.ADM, label: 'ADM', packageName: DOWNLOADERS.ADM },
     { icon: downloaderIcons.ABDM, label: 'ABDM', packageName: DOWNLOADERS.ABDM },
     { icon: downloaderIcons.FDM, label: 'FDM', packageName: DOWNLOADERS.FDM },
+    { icon: downloaderIcons.MDM, label: 'MDM', packageName: DOWNLOADERS.MDM },
     { icon: downloaderIcons.ARIA2, label: 'Aria2 RPC', packageName: ARIA2_DOWNLOADER_VALUE },
     { icon: downloaderIcons.EDGE, label: 'Edge', packageName: EDGE_DOWNLOADER_VALUE },
 ];
@@ -192,8 +193,12 @@ export async function showDownloadPicker(
     const layoutPicker = () => {
         const vvp = window.visualViewport;
         const w = vvp ? vvp.width : document.documentElement.clientWidth;
+        const h = vvp ? vvp.height : document.documentElement.clientHeight;
         const card = shadow.querySelector('.edgedl-card') as HTMLDivElement | null;
-        if (card) card.style.maxWidth = w - 32 + 'px';
+        if (card) {
+            card.style.maxWidth = w - 32 + 'px';
+            card.style.maxHeight = Math.max(0, h - 32) + 'px';
+        }
     };
     layoutPicker();
 
@@ -271,6 +276,7 @@ export async function showDownloadPicker(
             will-change: opacity, transform;
             pointer-events: auto;
             box-sizing: border-box;
+            overflow-y: auto;
             font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
             font-weight: 400;
             line-height: 1.4;
