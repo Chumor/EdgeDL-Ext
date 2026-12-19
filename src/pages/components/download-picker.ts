@@ -193,8 +193,12 @@ export async function showDownloadPicker(
     const layoutPicker = () => {
         const vvp = window.visualViewport;
         const w = vvp ? vvp.width : document.documentElement.clientWidth;
+        const h = vvp ? vvp.height : document.documentElement.clientHeight;
         const card = shadow.querySelector('.edgedl-card') as HTMLDivElement | null;
-        if (card) card.style.maxWidth = w - 32 + 'px';
+        if (card) {
+            card.style.maxWidth = w - 32 + 'px';
+            card.style.maxHeight = Math.max(0, h - 32) + 'px';
+        }
     };
     layoutPicker();
 
@@ -272,6 +276,7 @@ export async function showDownloadPicker(
             will-change: opacity, transform;
             pointer-events: auto;
             box-sizing: border-box;
+            overflow-y: auto;
             font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
             font-weight: 400;
             line-height: 1.4;
