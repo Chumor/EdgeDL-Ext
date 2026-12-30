@@ -6,6 +6,7 @@ import { storage } from '@/pkg/browser/api';
 import { applyLocaleDirection, getMessage } from '@/pkg/browser/i18n';
 import { ARIA2_DOWNLOADER_VALUE } from '@/pkg/core/aria2';
 import { DEFAULT_DOWNLOADER_KEY, DOWNLOADERS, EDGE_DOWNLOADER_VALUE, getEdgeDLVersion } from '@/pkg/services/config';
+import { formatFileSize } from '@/pkg/core/smart-intercept';
 import { downloaderIcons } from './assets/icons';
 
 export interface ExternalDownloadPickerResult {
@@ -29,7 +30,7 @@ interface DownloaderOption {
     packageName: string;
 }
 
-const DOWNLOADER_OPTIONS: DownloaderOption[] = [
+export const DOWNLOADER_OPTIONS: DownloaderOption[] = [
     { icon: downloaderIcons.IDM, label: '1DM', packageName: DOWNLOADERS.IDM },
     { icon: downloaderIcons.IDM_PLUS, label: '1DM+', packageName: DOWNLOADERS.IDM_PLUS },
     { icon: downloaderIcons.ADM, label: 'ADM', packageName: DOWNLOADERS.ADM },
@@ -40,15 +41,17 @@ const DOWNLOADER_OPTIONS: DownloaderOption[] = [
     { icon: downloaderIcons.EDGE, label: 'Edge', packageName: EDGE_DOWNLOADER_VALUE },
 ];
 
-interface DownloadPickerOptions {
+export interface DownloadPickerOptions {
     downloadUrl?: string;
+    filename?: string;
+    fileSize?: number;
 }
 
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
 
-type CopyButtonState = 'copy' | 'copied' | 'failed';
+export type CopyButtonState = 'copy' | 'copied' | 'failed';
 
-function createCopyIcon(state: CopyButtonState) {
+export function createCopyIcon(state: CopyButtonState) {
     const icon = document.createElementNS(SVG_NAMESPACE, 'svg');
     icon.setAttribute('aria-hidden', 'true');
     icon.setAttribute('fill', 'none');
@@ -92,7 +95,7 @@ function setCopyButtonState(button: HTMLButtonElement, state: CopyButtonState) {
     button.replaceChildren(createCopyIcon(state));
 }
 
-async function copyText(value: string) {
+export async function copyText(value: string) {
     try {
         await navigator.clipboard.writeText(value);
         return;
@@ -114,7 +117,7 @@ async function copyText(value: string) {
     }
 }
 
-function createPickerContent(shadow: ShadowRoot, downloadUrl: string) {
+function createPickerContent(shadow: ShadowRoot, downloadUrl: string, filename: string, fileSize?: number) {
     const background = document.createElement('div');
     background.className = 'edgedl-bg';
 
@@ -140,6 +143,14 @@ function createPickerContent(shadow: ShadowRoot, downloadUrl: string) {
     copyButton.setAttribute('aria-label', copyButton.title);
     copyButton.setAttribute('aria-live', 'polite');
     copyButton.appendChild(createCopyIcon('copy'));
+
+    const metaText = [filename, formatFileSize(fileSize)].filter(Boolean).join(' · ');
+    const fileMeta = metaText ? document.createElement('div') : null;
+    if (fileMeta) {
+        fileMeta.className = 'edgedl-file-meta';
+        fileMeta.textContent = metaText;
+        fileMeta.title = metaText;
+    }
 
     const options = document.createElement('div');
     options.className = 'edgedl-options';
@@ -170,7 +181,7 @@ function createPickerContent(shadow: ShadowRoot, downloadUrl: string) {
     labelText.textContent = getMessage('setDefaultDownloader');
 
     label.append(checkbox, labelText);
-    card.append(heading, versionTag, copyButton, options, label);
+    card.append(...(fileMeta ? [heading, fileMeta] : [heading]), versionTag, copyButton, options, label);
     viewport.appendChild(card);
     shadow.append(background, viewport);
 }
@@ -189,8 +200,9 @@ export async function showDownloadPicker(
     picker.classList.add('initializing');
 
     const downloadUrl = pickerOptions.downloadUrl?.trim() || '';
+    const filename = pickerOptions.filename?.trim() || '';
     const shadow = picker.attachShadow({ mode: 'open' });
-    createPickerContent(shadow, downloadUrl);
+    createPickerContent(shadow, downloadUrl, filename, pickerOptions.fileSize);
 
     document.documentElement.appendChild(picker);
 
@@ -309,10 +321,25 @@ export async function showDownloadPicker(
         }
 
         h3 {
-            margin: 8px 0 18px 0;
+            margin: 8px 0 14px 0;
             font-weight: 600;
             font-size: 16px;
             color: var(--edgedl-text);
+        }
+
+        .edgedl-file-meta {
+            width: 100%;
+            margin: -8px 0 14px 0;
+            padding: 6px 10px;
+            border-radius: 10px;
+            background: var(--edgedl-highlight);
+            color: var(--edgedl-muted);
+            font-size: 11px;
+            line-height: 1.35;
+            text-align: center;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
         }
 
         .edgedl-version-tag {
@@ -606,7 +633,7 @@ export async function showDownloadPicker(
 
         // 点击唤起
         shadow.querySelectorAll<HTMLButtonElement>('.edgedl-options button').forEach((btn) => {
-            btn.addEventListener('click', async () => {
+            btn.addEventListener('click', () => {
                 const pkg = btn.dataset.pkg || '';
                 const selectedButton = shadow.querySelector<HTMLButtonElement>('button.selected');
                 selectedButton?.setAttribute('aria-pressed', 'false');
@@ -614,9 +641,11 @@ export async function showDownloadPicker(
                 btn.classList.add('selected');
                 btn.setAttribute('aria-pressed', 'true');
 
-                // 按当前选择更新默认下载器
+                // 按当前选择更新默认下载器（不阻塞同步用户手势回调）
                 if (defaultCheckbox.checked) {
-                    await storage.set(DEFAULT_DOWNLOADER_KEY, pkg);
+                    void storage.set(DEFAULT_DOWNLOADER_KEY, pkg).catch((error: unknown) => {
+                        console.error('[EdgeDL] Failed to save default downloader', error);
+                    });
                 }
 
                 if (pkg === EDGE_DOWNLOADER_VALUE) {

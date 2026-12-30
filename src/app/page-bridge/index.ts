@@ -17,7 +17,7 @@ interface EdgeDLWindow extends Window {
     let lastDownloadControlAt = 0;
     let allowedNavigationUrl = '';
     let allowedNavigationExpiresAt = 0;
-    let interceptEnabled = true;
+    let interceptEnabled = false;
 
     function normalizeUrl(input: unknown) {
         if (!input) return '';

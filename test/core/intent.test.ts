@@ -24,3 +24,21 @@ test('builds https Android intent URLs for Mister Download Manager', () => {
         'intent://example.com/archive.zip#Intent;scheme=https;package=com.misterdownloadmanager.android;type=*/*;action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;end',
     );
 });
+
+test('preserves signed CDN query parameters without truncation or double-encoding for every supported downloader', () => {
+    const signedCdnUrl =
+        'https://objects.cdn.example.com/releases/dir%2Fapp+v2.apk?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIA%2F20261230%2Fus-east-1&X-Amz-Signature=a+b%3Dc%2Fd#ignored-hash';
+    const expectedPath =
+        'objects.cdn.example.com/releases/dir%2Fapp+v2.apk?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIA%2F20261230%2Fus-east-1&X-Amz-Signature=a+b%3Dc%2Fd';
+
+    for (const [name, packageName] of Object.entries(DOWNLOADERS)) {
+        const intentUrl = buildIntentUrl(signedCdnUrl, packageName);
+        assert.equal(
+            intentUrl,
+            `intent://${expectedPath}#Intent;scheme=https;package=${packageName};type=*/*;action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;end`,
+            `downloader ${name}`,
+        );
+        assert.equal(intentUrl.includes('#ignored-hash'), false, `fragment stripped for ${name}`);
+        assert.equal(intentUrl.includes('%252F'), false, `no double-encoding for ${name}`);
+    }
+});

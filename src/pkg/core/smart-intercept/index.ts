@@ -1,0 +1,481 @@
+/**
+ * @module core/smart-intercept
+ * @description Browser-layer download interception decision engine, response-header parser,
+ * redirect metadata tracker, and native-download bypass registry.
+ */
+import { DEFAULT_HANDOFF_MODE, EDGE_DOWNLOADER_VALUE, type HandoffMode } from '../../services/config/index.ts';
+
+export type BrowserDownloadItemLike = {
+    byExtensionId?: string;
+    fileSize?: number;
+    filename?: string;
+    finalUrl?: string;
+    id: number;
+    mime?: string;
+    referrer?: string;
+    startTime?: string;
+    state?: string;
+    totalBytes?: number;
+    url: string;
+};
+
+export type TrackedRequestMetadata = {
+    contentLength: number;
+    filename: string;
+    finalUrl: string;
+    initialUrl: string;
+    isAttachment: boolean;
+    method: string;
+    mimeType: string;
+    recordedAt: number;
+    referer: string;
+    requestId: string;
+    tabId: number;
+};
+
+type RequestEventBase = {
+    documentUrl?: string;
+    initiator?: string;
+    method?: string;
+    now?: number;
+    requestId: string;
+    tabId: number;
+    url: string;
+};
+
+export type InterceptedBrowserDownload = {
+    filename: string;
+    fileSize: number;
+    initialUrl: string;
+    mime: string;
+    referer: string;
+    tabId: number;
+    url: string;
+};
+
+export type BrowserDownloadDecision =
+    { action: 'ignore'; reason: string } | { action: 'intercept'; download: InterceptedBrowserDownload };
+
+function parseHttpUrl(url: string | undefined | null): URL | null {
+    if (!url || typeof url !== 'string') return null;
+    try {
+        const parsed = new URL(url.trim());
+        return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+export const isHttpDownloadUrl = (url: string | undefined | null): url is string => parseHttpUrl(url) !== null;
+export const isScriptableWebUrl = isHttpDownloadUrl;
+export const getHostnameFromUrl = (url: string | undefined | null): string =>
+    parseHttpUrl(url)?.hostname.toLowerCase() ?? '';
+
+export function normalizeHttpUrl(url: string | undefined | null): string {
+    const parsed = parseHttpUrl(url);
+    if (!parsed) return '';
+    parsed.hash = '';
+    return parsed.href;
+}
+
+const isPrivateIpv4Octets = (a: number, b: number) =>
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b >= 64 && b <= 127);
+
+export function isPrivateOrLocalHost(hostname: string | undefined | null): boolean {
+    const trimmed = (hostname || '')
+        .trim()
+        .toLowerCase()
+        .replace(/^\[|\]$/g, '');
+    const host = trimmed.endsWith('.') ? trimmed.slice(0, -1) : trimmed;
+    if (!host) return false;
+    if (/^(?:localhost|.*\.(?:localhost|local|internal))$/.test(host)) return true;
+
+    const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ipv4) {
+        const [a, b, c, d] = ipv4.slice(1).map(Number);
+        return Math.max(a, b, c, d) <= 255 && isPrivateIpv4Octets(a, b);
+    }
+    if (!host.includes(':')) return !host.includes('.');
+    if (/^(?:[:0]+1?|f[cd][0-9a-f]{0,2}:|fe[89ab][0-9a-f]?:)/.test(host)) return true;
+    const mapped = host.match(/^::ffff:([0-9a-f.:]+)$/)?.[1];
+    if (!mapped) return false;
+    if (mapped.includes('.')) return isPrivateOrLocalHost(mapped);
+    const parts = mapped.split(':').map((p) => Number.parseInt(p, 16));
+    return parts.length === 2 && parts.every(Number.isFinite) && isPrivateIpv4Octets(parts[0] >> 8, parts[0] & 255);
+}
+
+export function isBlankOrNewTabUrl(url: string | undefined | null): boolean {
+    const v = (url || '').trim().toLowerCase();
+    return (
+        !v ||
+        v === 'about:blank' ||
+        v === 'about:newtab' ||
+        /^(?:edge|chrome|chrome-native):\/\/newtab(?:\/|[?#].*)?$/.test(v)
+    );
+}
+
+export const isErrorPageUrl = (url: string | undefined | null): boolean =>
+    /^(?:chrome|edge)-error:\/\//i.test((url || '').trim());
+
+export const normalizeHandoffMode = (v: unknown): HandoffMode =>
+    v === 'auto' || v === 'always' || v === 'never' ? v : DEFAULT_HANDOFF_MODE;
+
+const safeDecode = (v: string) => {
+    try {
+        return decodeURIComponent(v);
+    } catch {
+        return v;
+    }
+};
+
+export function extractFilenameFromPath(filePath: string | undefined | null): string {
+    if (typeof filePath !== 'string') return '';
+    const base =
+        filePath
+            .trim()
+            .split(/[/\\]+/)
+            .filter(Boolean)
+            .pop()
+            ?.trim() || '';
+    return base === '.' || base === '..' ? '' : base;
+}
+
+export function sanitizeDownloadFilename(filename: string | undefined | null): string {
+    const base = extractFilenameFromPath(filename);
+    if (!base) return '';
+    const isBad = (ch: string) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127 || '<>:"|?*'.includes(ch);
+    const cleaned = Array.from(base, (ch) => (isBad(ch) ? '_' : ch))
+        .join('')
+        .replace(/^[.\s]+|[.\s]+$/g, '')
+        .slice(0, 200);
+    return cleaned === '.' || cleaned === '..' ? '' : cleaned;
+}
+
+export function extractFilenameFromUrl(url: string | undefined | null): string {
+    const last = parseHttpUrl(url)?.pathname.split('/').filter(Boolean).pop();
+    return last ? extractFilenameFromPath(safeDecode(last)) : '';
+}
+
+export const parseMimeType = (header: string | undefined | null): string =>
+    typeof header === 'string' ? header.split(';', 1)[0].trim().toLowerCase() : '';
+
+export function parseContentDisposition(headerValue: string | undefined | null) {
+    const trimmed = typeof headerValue === 'string' ? headerValue.trim() : '';
+    if (!trimmed) return { filename: '', isAttachment: false };
+
+    const isAttachment = trimmed.split(';', 1)[0].trim().toLowerCase() === 'attachment';
+    // RFC 5987 / RFC 6266 extended filename* takes precedence over filename.
+    const ext = trimmed.match(/;\s*filename\*\s*=\s*(?:"([^"]*)"|([^;\r\n]+))/i);
+    const rawExt = (ext?.[1] ?? ext?.[2] ?? '').trim();
+    const encoded = rawExt.match(/^[^']*'[^']*'(.*)$/);
+    let candidate = rawExt ? safeDecode(encoded ? encoded[1] : rawExt) : '';
+
+    if (!extractFilenameFromPath(candidate)) {
+        const quoted = trimmed.match(/;\s*filename\s*=\s*"((?:\\.|[^"\\])*)"/i);
+        const bare = !quoted ? trimmed.match(/;\s*filename\s*=\s*([^;\r\n]+)/i) : null;
+        const raw = quoted ? quoted[1].replace(/\\(.)/g, '$1') : bare ? bare[1].trim().replace(/^['"]|['"]$/g, '') : '';
+        candidate = raw ? safeDecode(raw) : '';
+    }
+    return { filename: extractFilenameFromPath(candidate), isAttachment };
+}
+
+export function formatFileSize(bytes: number | undefined | null): string {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
+    let value = bytes;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit += 1;
+    }
+    const text =
+        unit === 0 ? `${Math.round(value)}` : value >= 100 ? value.toFixed(0) : value.toFixed(1).replace(/\.0$/, '');
+    return `${text} ${units[unit]}`;
+}
+
+export const isNativeDownloadCanceled = (cancelSucceeded: boolean, postCancelState?: string): boolean =>
+    postCancelState === 'interrupted' ? true : postCancelState ? false : cancelSucceeded;
+
+export class RequestMetadataTracker {
+    private readonly maxEntries: number;
+    private readonly ttlMs: number;
+    private readonly byRequest = new Map<string, TrackedRequestMetadata>();
+
+    constructor(options: { maxEntries?: number; ttlMs?: number } = {}) {
+        this.ttlMs = options.ttlMs ?? 30_000;
+        this.maxEntries = options.maxEntries ?? 100;
+    }
+
+    recordRedirect(input: RequestEventBase & { redirectUrl: string; statusCode?: number }) {
+        const now = input.now ?? Date.now();
+        this.prune(now);
+
+        const prev = this.byRequest.get(input.requestId);
+        const initialUrl = prev?.initialUrl || normalizeHttpUrl(input.url);
+        const finalUrl = normalizeHttpUrl(input.redirectUrl);
+        if (!initialUrl || !finalUrl) return;
+
+        const raw = (input.method || 'GET').toUpperCase();
+        const method = input.statusCode === 307 || input.statusCode === 308 ? raw : raw === 'HEAD' ? 'HEAD' : 'GET';
+        this.saveEntry(prev, input, {
+            finalUrl,
+            initialUrl,
+            method,
+            recordedAt: now,
+            tabId: prev && prev.tabId >= 0 ? prev.tabId : input.tabId,
+        });
+    }
+
+    recordHeaders(
+        input: RequestEventBase & { responseHeaders?: Array<{ name: string; value?: string }>; statusCode: number },
+    ) {
+        const now = input.now ?? Date.now();
+        this.prune(now);
+        const finalUrl = input.statusCode >= 200 && input.statusCode < 300 ? normalizeHttpUrl(input.url) : '';
+        if (!finalUrl) return;
+
+        const hdr = (name: string) =>
+            input.responseHeaders?.find((h) => h.name.toLowerCase() === name && typeof h.value === 'string')?.value ??
+            '';
+        const prev = this.byRequest.get(input.requestId);
+        const { filename, isAttachment } = parseContentDisposition(hdr('content-disposition'));
+        const len = Number.parseInt(hdr('content-length'), 10);
+
+        this.saveEntry(prev, input, {
+            contentLength: Number.isFinite(len) && len > 0 ? len : -1,
+            filename,
+            finalUrl,
+            initialUrl: prev?.initialUrl || finalUrl,
+            isAttachment,
+            method: (input.method || 'GET').toUpperCase(),
+            mimeType: parseMimeType(hdr('content-type')),
+            recordedAt: now,
+            tabId: input.tabId >= 0 ? input.tabId : (prev?.tabId ?? -1),
+        });
+    }
+
+    lookup(
+        urls: Array<string | undefined | null>,
+        options: number | { consume?: boolean; now?: number; requestId?: string; tabId?: number } = Date.now(),
+    ): TrackedRequestMetadata | null {
+        const opts = typeof options === 'number' ? { now: options } : options;
+        this.prune(opts.now ?? Date.now());
+
+        let best = opts.requestId ? (this.byRequest.get(opts.requestId) ?? null) : null;
+        if (!best) {
+            const targets = new Set(urls.map(normalizeHttpUrl).filter(Boolean));
+            let bestScore = -1;
+            for (const entry of this.byRequest.values()) {
+                const matchFinal = targets.has(entry.finalUrl);
+                if (!matchFinal && !targets.has(entry.initialUrl)) continue;
+                const tabMatch = typeof opts.tabId === 'number' && opts.tabId >= 0 && entry.tabId === opts.tabId;
+                const score = (tabMatch ? 2 : 0) + (matchFinal ? 1 : 0);
+                if (score >= bestScore) {
+                    bestScore = score;
+                    best = entry;
+                }
+            }
+        }
+        if (best && opts.consume) this.byRequest.delete(best.requestId);
+        return best;
+    }
+
+    private saveEntry(
+        prev: TrackedRequestMetadata | undefined,
+        input: RequestEventBase,
+        fields: Partial<TrackedRequestMetadata> &
+            Pick<TrackedRequestMetadata, 'finalUrl' | 'initialUrl' | 'method' | 'recordedAt' | 'tabId'>,
+    ) {
+        const referer = prev?.referer || normalizeHttpUrl(input.documentUrl || input.initiator);
+        const entry: TrackedRequestMetadata = {
+            contentLength: -1,
+            filename: '',
+            isAttachment: false,
+            mimeType: '',
+            referer,
+            requestId: input.requestId,
+            ...fields,
+        };
+        this.byRequest.delete(entry.requestId);
+        this.byRequest.set(entry.requestId, entry);
+        while (this.byRequest.size > this.maxEntries) {
+            const oldest = this.byRequest.keys().next().value;
+            if (oldest === undefined) break;
+            this.byRequest.delete(oldest);
+        }
+    }
+
+    private prune(now: number) {
+        for (const [k, entry] of this.byRequest) if (now - entry.recordedAt > this.ttlMs) this.byRequest.delete(k);
+    }
+}
+
+export class DownloadBypassRegistry {
+    private readonly bypassTtlMs: number;
+    private readonly dedupTtlMs: number;
+    private readonly allowedNative = new Map<string, number>();
+    private readonly handledIds = new Map<number, number>();
+
+    constructor(options: { bypassTtlMs?: number; dedupTtlMs?: number } = {}) {
+        this.bypassTtlMs = options.bypassTtlMs ?? 30_000;
+        this.dedupTtlMs = options.dedupTtlMs ?? 10_000;
+    }
+
+    allowNativeDownload(url: string, now = Date.now()) {
+        this.prune(this.allowedNative, now);
+        const norm = normalizeHttpUrl(url);
+        if (norm) this.allowedNative.set(norm, now + this.bypassTtlMs);
+    }
+
+    consumeAllowedNativeDownload(urls: Array<string | undefined | null>, now = Date.now()): boolean {
+        this.prune(this.allowedNative, now);
+        for (const candidate of urls) {
+            const norm = normalizeHttpUrl(candidate);
+            const exp = norm ? this.allowedNative.get(norm) : undefined;
+            if (exp !== undefined && exp >= now) return this.allowedNative.delete(norm);
+        }
+        return false;
+    }
+
+    markIntercepted(id: number, now = Date.now()) {
+        this.prune(this.handledIds, now);
+        this.handledIds.set(id, now + this.dedupTtlMs);
+    }
+
+    isRecentlyIntercepted(id: number, now = Date.now()) {
+        this.prune(this.handledIds, now);
+        return (this.handledIds.get(id) ?? -1) >= now;
+    }
+
+    private prune<K>(map: Map<K, number>, now: number) {
+        for (const [k, exp] of map) if (exp < now) map.delete(k);
+    }
+}
+
+export function evaluateBrowserDownload(input: {
+    blockedHosts: string[];
+    bypassAllowed?: boolean;
+    defaultDownloader: string | null;
+    item: BrowserDownloadItemLike;
+    now?: number;
+    openerTabUrl?: string;
+    ownExtensionId?: string;
+    recentlyIntercepted?: boolean;
+    requestMeta?: TrackedRequestMetadata | null;
+    smartInterceptionEnabled: boolean;
+    sourceTabUrl?: string;
+}): BrowserDownloadDecision {
+    const ignore = (reason: string): BrowserDownloadDecision => ({ action: 'ignore', reason });
+    const now = input.now ?? Date.now();
+    const { item, requestMeta: meta } = input;
+    const startedAt = item.startTime ? Date.parse(item.startTime) : Number.NaN;
+
+    if (!input.smartInterceptionEnabled) return ignore('smart-disabled');
+    if (input.defaultDownloader === EDGE_DOWNLOADER_VALUE) return ignore('edge-default');
+    if (item.state && item.state !== 'in_progress') return ignore('not-in-progress');
+    if (Number.isFinite(startedAt) && now - startedAt > 60_000) return ignore('stale');
+    if (input.ownExtensionId && item.byExtensionId === input.ownExtensionId) return ignore('own-extension');
+    if (input.bypassAllowed) return ignore('bypassed');
+    if (input.recentlyIntercepted) return ignore('duplicate');
+
+    const url = [item.finalUrl, meta?.finalUrl, item.url].find(isHttpDownloadUrl)?.trim() ?? '';
+    if (!url) return ignore('non-http');
+
+    const method = meta?.method?.toUpperCase() || '';
+    if (method && method !== 'GET' && method !== 'HEAD') return ignore('non-get-method');
+
+    const mime = parseMimeType(item.mime) || meta?.mimeType || '';
+    if (mime === 'multipart/related' || mime === 'application/x-mimearchive') return ignore('offline-page');
+    if ((mime === 'text/html' || mime === 'application/xhtml+xml') && !meta?.isAttachment)
+        return ignore('html-document');
+
+    const initialUrl = isHttpDownloadUrl(item.url) ? item.url.trim() : url;
+    const referers = [item.referrer, meta?.referer, input.sourceTabUrl, input.openerTabUrl];
+    const referer = referers.find(isHttpDownloadUrl)?.trim() ?? '';
+    const blocked = new Set(input.blockedHosts.map((h) => h.trim().toLowerCase()).filter(Boolean));
+    const pageCtx = [input.sourceTabUrl, input.openerTabUrl, referer].filter(isHttpDownloadUrl);
+    if (
+        blocked.size > 0 &&
+        (pageCtx.length ? pageCtx : [initialUrl, url]).some((u) => blocked.has(getHostnameFromUrl(u)))
+    )
+        return ignore('site-paused');
+
+    const sizes = [item.fileSize, item.totalBytes, meta?.contentLength];
+    const fileSize = sizes.find((n): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0) ?? -1;
+    const filename =
+        extractFilenameFromPath(item.filename) ||
+        extractFilenameFromPath(meta?.filename) ||
+        extractFilenameFromUrl(url) ||
+        extractFilenameFromUrl(item.url);
+    return {
+        action: 'intercept',
+        download: {
+            filename,
+            fileSize,
+            initialUrl,
+            mime,
+            referer,
+            tabId: meta && meta.tabId >= 0 ? meta.tabId : -1,
+            url,
+        },
+    };
+}
+
+export function collectHandoffTabCandidateIds(tabs: Array<{ id?: number; url?: string } | null | undefined>): number[] {
+    const valid = tabs.filter(
+        (t): t is { id: number; url: string } => typeof t?.id === 'number' && t.id >= 0 && isHttpDownloadUrl(t.url),
+    );
+    return [...new Set(valid.map((t) => t.id))];
+}
+
+export const shouldRetrySettledActiveTab = (
+    activeTab: { id?: number; url?: string } | null | undefined,
+    preferredTabId: number,
+) => !activeTab || isBlankOrNewTabUrl(activeTab.url) || (preferredTabId >= 0 && activeTab.id === preferredTabId);
+
+export function planInterceptedDownloadHandoff(input: {
+    defaultDownloader: string | null;
+    handoffMode: HandoffMode;
+    hasWebTab: boolean;
+    isAria2: boolean;
+    isIntentDownloader: boolean;
+    isPrivateHost?: boolean;
+}) {
+    if (!input.isAria2 && (!input.defaultDownloader || !input.isIntentDownloader)) {
+        return {
+            strategy: (input.hasWebTab ? 'web-tab-picker' : 'standalone-picker') as
+                'standalone-picker' | 'web-tab-picker',
+        };
+    }
+    if (input.hasWebTab) return { handoffMode: input.handoffMode, strategy: 'web-tab-handoff' as const };
+    if (input.handoffMode === 'always' || (input.isAria2 && input.isPrivateHost))
+        return { strategy: 'standalone-handoff' as const };
+    if (input.isAria2) return { strategy: 'aria2-background' as const };
+    return { fallbackToStandalone: input.handoffMode === 'auto', strategy: 'direct-tab-intent' as const };
+}
+
+export function planContentHandoffExecution(input: {
+    defaultDownloader: string | null;
+    handoffMode: HandoffMode;
+    hasActiveUserActivation: boolean;
+    hasRecentTrustedGesture?: boolean;
+    isAria2?: boolean;
+    isIntentDownloader: boolean;
+    isPrivateHost?: boolean;
+}) {
+    if (!input.isAria2 && (!input.defaultDownloader || !input.isIntentDownloader))
+        return { action: 'show-picker' as const };
+    if (input.handoffMode === 'always') return { action: 'show-handoff-card' as const };
+    if (input.isAria2) {
+        const confirm = input.isPrivateHost || (input.handoffMode === 'auto' && !input.hasRecentTrustedGesture);
+        return { action: (confirm ? 'show-handoff-card' : 'submit-aria2') as 'show-handoff-card' | 'submit-aria2' };
+    }
+    const method = (input.hasActiveUserActivation ? 'location' : 'tabs-update') as 'location' | 'tabs-update';
+    return { action: 'launch-direct' as const, fallbackToCard: input.handoffMode === 'auto', method };
+}

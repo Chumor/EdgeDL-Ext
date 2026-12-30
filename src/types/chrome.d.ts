@@ -12,6 +12,7 @@ declare namespace chrome {
             url?: string;
         }
 
+        const id: string;
         const lastError: { message?: string } | undefined;
         function getURL(path: string): string;
         function sendMessage(message: unknown): Promise<unknown>;
@@ -57,7 +58,9 @@ declare namespace chrome {
 
     namespace tabs {
         interface Tab {
+            active?: boolean;
             id?: number;
+            openerTabId?: number;
             title?: string;
             url?: string;
         }
@@ -72,9 +75,14 @@ declare namespace chrome {
             url?: string;
         }
 
+        type TabProperties = { active?: boolean; url?: string };
+
+        function create(createProperties: TabProperties): Promise<Tab>;
         function get(tabId: number): Promise<Tab>;
         function query(queryInfo: Record<string, unknown>): Promise<Tab[]>;
+        function remove(tabIds: number | number[]): Promise<void>;
         function sendMessage(tabId: number, message: unknown): Promise<unknown>;
+        function update(tabId: number, updateProperties: TabProperties): Promise<Tab>;
 
         const onActivated: {
             addListener(callback: (activeInfo: TabActiveInfo) => void): void;
@@ -82,6 +90,56 @@ declare namespace chrome {
 
         const onUpdated: {
             addListener(callback: (tabId: number, changeInfo: TabChangeInfo, tab: Tab) => void): void;
+        };
+    }
+
+    namespace downloads {
+        interface DownloadItem {
+            byExtensionId?: string;
+            fileSize?: number;
+            filename?: string;
+            finalUrl?: string;
+            id: number;
+            mime?: string;
+            referrer?: string;
+            startTime?: string;
+            state?: 'complete' | 'in_progress' | 'interrupted';
+            totalBytes?: number;
+            url: string;
+        }
+
+        function cancel(downloadId: number): Promise<void>;
+        function download(options: { filename?: string; url: string }): Promise<number>;
+        function erase(query: { id?: number }): Promise<number[]>;
+        function search(query: { id?: number }): Promise<DownloadItem[]>;
+        const onCreated: { addListener(callback: (downloadItem: DownloadItem) => void): void };
+    }
+
+    namespace webRequest {
+        type RequestFilter = { types?: string[]; urls: string[] };
+
+        interface WebResponseHeadersDetails {
+            documentUrl?: string;
+            initiator?: string;
+            method: string;
+            requestId: string;
+            responseHeaders?: Array<{ name: string; value?: string }>;
+            statusCode: number;
+            tabId: number;
+            url: string;
+        }
+
+        type WebRedirectionResponseDetails = WebResponseHeadersDetails & { redirectUrl: string };
+
+        const onBeforeRedirect: {
+            addListener(callback: (details: WebRedirectionResponseDetails) => void, filter: RequestFilter): void;
+        };
+        const onHeadersReceived: {
+            addListener(
+                callback: (details: WebResponseHeadersDetails) => void,
+                filter: RequestFilter,
+                extraInfoSpec?: string[],
+            ): void;
         };
     }
 

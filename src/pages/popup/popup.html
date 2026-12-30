@@ -555,7 +555,8 @@
                 .status-row,
                 .downloader,
                 .action,
-                .version {
+                .version,
+                .segmented {
                     border-color: rgba(255, 255, 255, 0.08);
                 }
 
@@ -576,6 +577,59 @@
                     border: 1px solid rgba(255, 255, 255, 0.08);
                 }
             }
+
+            [hidden] {
+                display: none !important;
+            }
+            body.handoff-mode {
+                min-height: 100vh;
+                display: flex;
+                justify-content: center;
+                padding-top: 16px;
+            }
+            body.handoff-mode .app {
+                max-width: 420px;
+                max-height: none;
+            }
+            .truncate {
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .handoff-mode-card {
+                display: grid;
+                gap: 8px;
+                transition: opacity 160ms ease;
+            }
+            .handoff-mode-card.disabled {
+                opacity: 0.48;
+            }
+            .segmented {
+                display: grid;
+                grid-template-columns: repeat(3, 1fr);
+                gap: 4px;
+                padding: 3px;
+                border-radius: var(--radius-md);
+                background: var(--bg);
+                border: 1px solid var(--card-border);
+            }
+            .segment {
+                min-height: 30px;
+                padding: 4px 6px;
+                border-radius: 9px;
+                background: transparent;
+                color: var(--muted);
+                font-size: 11px;
+                font-weight: 600;
+                cursor: pointer;
+            }
+            .segment.selected {
+                background: var(--blue-soft);
+                color: var(--blue);
+            }
+            .segment:disabled {
+                cursor: not-allowed;
+            }
         </style>
     </head>
     <body>
@@ -593,7 +647,7 @@
                 <div id="version" class="version">v-</div>
             </header>
 
-            <div class="status-row">
+            <div id="status-row" class="status-row">
                 <div class="status-meta">
                     <div class="status-kicker" data-i18n="currentSite">Current site</div>
                     <div id="current-host" class="host" data-i18n="loading">Loading...</div>
@@ -603,7 +657,7 @@
                 </div>
             </div>
 
-            <div class="content">
+            <div id="popup-content" class="content">
                 <section class="group">
                     <div class="site-card">
                         <div>
@@ -628,6 +682,40 @@
                         <button id="reload-state" class="action" type="button" data-i18n="refreshStatus">
                             Refresh status
                         </button>
+                    </div>
+                </section>
+
+                <section class="group">
+                    <div class="site-card">
+                        <div>
+                            <h2 class="group-title" data-i18n="smartInterception">Browser detection</h2>
+                            <div id="smart-intercept-desc" class="group-desc" data-i18n="smartInterceptionEnabledDesc">
+                                Catch downloads started by Edge
+                            </div>
+                        </div>
+                        <button
+                            id="smart-intercept-switch"
+                            class="switch"
+                            type="button"
+                            aria-label="Toggle browser download detection"
+                            data-i18n-aria-label="toggleSmartInterception"
+                            aria-pressed="true"
+                        ></button>
+                    </div>
+                    <div id="handoff-mode-card" class="site-card handoff-mode-card">
+                        <div>
+                            <h3 class="group-title" data-i18n="handoffPromptMode">Confirm before opening</h3>
+                            <div id="handoff-mode-desc" class="group-desc" data-i18n="handoffModeAutoDesc">
+                                Open directly; prompt only if blocked
+                            </div>
+                        </div>
+                        <div
+                            id="handoff-mode-group"
+                            class="segmented"
+                            role="radiogroup"
+                            aria-label="Confirm before opening"
+                            data-i18n-aria-label="handoffPromptMode"
+                        ></div>
                     </div>
                 </section>
 
@@ -741,6 +829,22 @@
                     ></div>
                 </section>
             </div>
+
+            <section id="handoff-view" class="content" hidden>
+                <div class="site-card">
+                    <div style="min-width: 0; flex: 1">
+                        <div class="status-kicker" data-i18n="downloadReady">Download ready</div>
+                        <div id="handoff-filename" class="group-title truncate" data-i18n="loading">Loading...</div>
+                        <div id="handoff-submeta" class="group-desc truncate"></div>
+                    </div>
+                </div>
+                <div class="actions">
+                    <button id="handoff-reopen" class="action primary" type="button" data-i18n="chooseDownloader">
+                        Choose a downloader
+                    </button>
+                    <button id="handoff-close" class="action" type="button" data-i18n="closeTab">Close tab</button>
+                </div>
+            </section>
 
             <div id="toast" class="toast" role="status" aria-live="polite"></div>
         </main>

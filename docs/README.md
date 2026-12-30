@@ -55,7 +55,9 @@ The secret stays in browser-local storage. Use **Test connection** to verify the
 | Permission | Purpose |
 | --- | --- |
 | `storage` | Save site settings, default handling, and other local configuration. |
-| `tabs` | Get current tab information for Popup display and site-level configuration. |
+| `tabs` | Get current tab information for Popup display, site settings, and opening downloads. |
+| `downloads` | Detect downloads started by Edge, cancel Edge's copy when opening an external downloader, and resume in Edge when requested. |
+| `webRequest` | Observe response headers (`Content-Disposition`, `Content-Type`, redirects) to identify real files and filenames accurately. |
 | `<all_urls>` | Detect downloads and connect to the configured aria2 RPC endpoint. |
 
 EdgeDL-Ext requests `<all_urls>` because download buttons, download links, and script-triggered downloads can appear on any website; the background service also needs to connect to the configured aria2 RPC endpoint. The extension processes download detection and configuration locally and does not upload browsing or download history.

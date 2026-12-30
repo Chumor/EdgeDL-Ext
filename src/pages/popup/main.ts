@@ -1,7 +1,13 @@
 import { downloaderIcons } from '@/pages/components/assets/icons';
+import { presentDownloadHandoff } from '@/pages/components/download-handoff';
 import { queryActiveTab, sendMessageToTab, sendRuntimeMessage, storage } from '@/pkg/browser/api';
 import { getMessage, localizeDocument } from '@/pkg/browser/i18n';
-import { EDGEDL_MESSAGE_SOURCE, type Aria2RuntimeResponse } from '@/pkg/browser/messages';
+import {
+    EDGEDL_MESSAGE_SOURCE,
+    type Aria2RuntimeResponse,
+    type GetPendingHandoffResponse,
+    type InterceptionCapabilitiesResponse,
+} from '@/pkg/browser/messages';
 import {
     ARIA2_CONFIG_KEY,
     ARIA2_DOWNLOADER_VALUE,
@@ -12,10 +18,27 @@ import {
     normalizeAria2Endpoint,
 } from '@/pkg/core/aria2';
 import { getInterceptSitesKey } from '@/pkg/core/intercept';
-import { DEFAULT_DOWNLOADER_KEY, DOWNLOADERS, EDGE_DOWNLOADER_VALUE, getEdgeDLVersion } from '@/pkg/services/config';
+import { formatFileSize, normalizeHandoffMode } from '@/pkg/core/smart-intercept';
+import {
+    DEFAULT_DOWNLOADER_KEY,
+    DEFAULT_HANDOFF_MODE,
+    DEFAULT_SMART_INTERCEPTION,
+    DOWNLOADERS,
+    EDGE_DOWNLOADER_VALUE,
+    HANDOFF_MODE_KEY,
+    type HandoffMode,
+    SMART_INTERCEPTION_KEY,
+    getEdgeDLVersion,
+} from '@/pkg/services/config';
 import { getErrorMessage } from '@/pkg/utils/error';
 
 const POPUP_COMMAND_SOURCE = 'edgedl-popup-command';
+
+const HANDOFF_MODE_KEYS: Record<HandoffMode, { desc: string; label: string }> = {
+    always: { desc: 'handoffModeAlwaysDesc', label: 'handoffModeAlways' },
+    auto: { desc: 'handoffModeAutoDesc', label: 'handoffModeAuto' },
+    never: { desc: 'handoffModeNeverDesc', label: 'handoffModeNever' },
+};
 
 const downloaderOptions = [
     {
@@ -81,7 +104,10 @@ interface PopupState {
     aria2Config: Aria2Config;
     aria2SettingsExpanded: boolean;
     defaultDownloader: string | null;
+    downloadsApiAvailable: boolean;
+    handoffMode: HandoffMode;
     siteState: SiteStateResponse | null;
+    smartInterceptionEnabled: boolean;
 }
 
 const state: PopupState = {
@@ -89,7 +115,10 @@ const state: PopupState = {
     aria2Config: { ...DEFAULT_ARIA2_CONFIG },
     aria2SettingsExpanded: false,
     defaultDownloader: null,
+    downloadsApiAvailable: true,
+    handoffMode: DEFAULT_HANDOFF_MODE,
     siteState: null,
+    smartInterceptionEnabled: DEFAULT_SMART_INTERCEPTION,
 };
 
 function qs<T extends Element>(selector: string) {
@@ -192,14 +221,39 @@ async function getCurrentSiteState(tab: chrome.tabs.Tab) {
     } satisfies SiteStateResponse;
 }
 
+async function loadInterceptionCapabilities() {
+    const res = await sendRuntimeMessage<InterceptionCapabilitiesResponse>({
+        source: EDGEDL_MESSAGE_SOURCE,
+        type: 'get-interception-capabilities',
+    }).catch(() => null);
+    if (res?.ok) {
+        return {
+            downloadsApiAvailable: res.downloadsApiAvailable,
+            handoffMode: normalizeHandoffMode(res.handoffMode),
+            smartInterceptionEnabled: res.smartInterceptionEnabled,
+        };
+    }
+    const [storedSmart, storedMode] = await Promise.all([
+        storage.get<boolean>(SMART_INTERCEPTION_KEY, DEFAULT_SMART_INTERCEPTION),
+        storage.get<HandoffMode>(HANDOFF_MODE_KEY, DEFAULT_HANDOFF_MODE),
+    ]);
+    return {
+        downloadsApiAvailable: true,
+        handoffMode: normalizeHandoffMode(storedMode),
+        smartInterceptionEnabled: typeof storedSmart === 'boolean' ? storedSmart : DEFAULT_SMART_INTERCEPTION,
+    };
+}
+
 async function loadState() {
-    const [tab, defaultDownloader, aria2Config, aria2SettingsExpanded] = await Promise.all([
+    const [tab, defaultDownloader, aria2Config, aria2SettingsExpanded, capabilities] = await Promise.all([
         queryActiveTab(),
         storage.get<string | null>(DEFAULT_DOWNLOADER_KEY, null),
         storage.get<Aria2Config>(ARIA2_CONFIG_KEY, DEFAULT_ARIA2_CONFIG),
         storage.get(ARIA2_SETTINGS_EXPANDED_KEY, false),
+        loadInterceptionCapabilities(),
     ]);
 
+    Object.assign(state, capabilities);
     state.activeTab = tab;
     state.aria2Config = normalizeAria2Config(aria2Config);
     state.aria2SettingsExpanded = aria2SettingsExpanded;
@@ -257,6 +311,39 @@ function renderSiteControls() {
     }
 
     siteDesc.textContent = enabled ? getMessage('siteTakeoverDescription') : getMessage('sitePausedToast');
+}
+
+function renderSmartInterceptionControls() {
+    const switchButton = qs<HTMLButtonElement>('#smart-intercept-switch');
+    const available = state.downloadsApiAvailable;
+    const active = available && state.smartInterceptionEnabled;
+    const descKey = !available
+        ? 'smartInterceptionUnavailableDesc'
+        : active
+          ? 'smartInterceptionEnabledDesc'
+          : 'smartInterceptionDisabledDesc';
+
+    switchButton.disabled = !available;
+    switchButton.classList.toggle('on', active);
+    switchButton.setAttribute('aria-pressed', String(active));
+    qs<HTMLElement>('#smart-intercept-desc').textContent = getMessage(descKey);
+    qs<HTMLElement>('#handoff-mode-card').classList.toggle('disabled', !active);
+    qs<HTMLElement>('#handoff-mode-desc').textContent = getMessage(HANDOFF_MODE_KEYS[state.handoffMode].desc);
+
+    const modes = (['auto', 'always', 'never'] as const).map((mode) => {
+        const selected = mode === state.handoffMode;
+        const btn = Object.assign(document.createElement('button'), {
+            className: `segment truncate${selected ? ' selected' : ''}`,
+            disabled: !active,
+            textContent: getMessage(HANDOFF_MODE_KEYS[mode].label),
+            type: 'button',
+        });
+        btn.dataset.handoffMode = mode;
+        btn.setAttribute('role', 'radio');
+        btn.setAttribute('aria-checked', String(selected));
+        return btn;
+    });
+    qs<HTMLElement>('#handoff-mode-group').replaceChildren(...modes);
 }
 
 function setAria2Status(message: string, type: 'error' | 'idle' | 'success' = 'idle') {
@@ -381,6 +468,7 @@ function renderDefaultDesc() {
 function render() {
     renderHeader();
     renderSiteControls();
+    renderSmartInterceptionControls();
     renderAria2Settings();
     renderDownloaderGrid();
     renderDefaultDesc();
@@ -447,6 +535,8 @@ async function refreshState() {
 function bindEvents() {
     const grid = qs<HTMLElement>('#downloader-grid');
     const switchButton = qs<HTMLButtonElement>('#site-switch');
+    const smartSwitchButton = qs<HTMLButtonElement>('#smart-intercept-switch');
+    const handoffModeGroup = qs<HTMLElement>('#handoff-mode-group');
     const openPickerButton = qs<HTMLButtonElement>('#open-picker');
     const refreshButton = qs<HTMLButtonElement>('#reload-state');
     const clearButton = qs<HTMLButtonElement>('#clear-default');
@@ -469,6 +559,44 @@ function bindEvents() {
                 busyElement: button,
                 failureMessage: getMessage('saveDefaultDownloaderFailed'),
                 logMessage: '[EdgeDL] Failed to update default downloader',
+            },
+        );
+    });
+
+    smartSwitchButton.addEventListener('click', () => {
+        if (!state.downloadsApiAvailable) return;
+        void runPopupAction(
+            async () => {
+                const next = !state.smartInterceptionEnabled;
+                await storage.set(SMART_INTERCEPTION_KEY, next);
+                state.smartInterceptionEnabled = next;
+                renderSmartInterceptionControls();
+                showToast(getMessage(next ? 'smartInterceptionEnabledToast' : 'smartInterceptionDisabledToast'));
+            },
+            {
+                busyElement: smartSwitchButton,
+                failureMessage: getMessage('toggleSmartInterceptionFailed'),
+                logMessage: '[EdgeDL] Failed to toggle smart interception',
+            },
+        );
+    });
+
+    handoffModeGroup.addEventListener('click', (event) => {
+        const btn = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('button[data-handoff-mode]');
+        if (!btn || btn.disabled || !state.downloadsApiAvailable || !state.smartInterceptionEnabled) return;
+        const nextMode = normalizeHandoffMode(btn.dataset.handoffMode);
+        if (nextMode === state.handoffMode) return;
+        void runPopupAction(
+            async () => {
+                await storage.set(HANDOFF_MODE_KEY, nextMode);
+                state.handoffMode = nextMode;
+                renderSmartInterceptionControls();
+                showToast(getMessage('handoffModeUpdatedToast', getMessage(HANDOFF_MODE_KEYS[nextMode].label)));
+            },
+            {
+                busyElement: btn,
+                failureMessage: getMessage('saveHandoffModeFailed'),
+                logMessage: '[EdgeDL] Failed to save handoff prompt mode',
             },
         );
     });
@@ -570,8 +698,44 @@ function bindEvents() {
     });
 }
 
+async function initHandoffMode(handoffId: string) {
+    document.body.classList.add('handoff-mode');
+    for (const id of ['#status-row', '#popup-content']) qs<HTMLElement>(id).hidden = true;
+    qs<HTMLElement>('#handoff-view').hidden = false;
+    qs<HTMLImageElement>('#brand-icon').src = downloaderIcons.EDGE;
+    qs<HTMLElement>('#version').textContent = `v${getEdgeDLVersion()}`;
+    const closeMsg = { source: EDGEDL_MESSAGE_SOURCE, type: 'close-handoff-tab' };
+    qs<HTMLButtonElement>('#handoff-close').addEventListener('click', () => {
+        void sendRuntimeMessage(closeMsg).finally(() => window.close());
+    });
+
+    const res = await sendRuntimeMessage<GetPendingHandoffResponse>({
+        id: handoffId,
+        source: EDGEDL_MESSAGE_SOURCE,
+        type: 'get-pending-handoff',
+    });
+    const reopenBtn = qs<HTMLButtonElement>('#handoff-reopen');
+    if (!res?.ok) {
+        qs<HTMLElement>('#handoff-filename').textContent = getMessage('handoffExpired');
+        reopenBtn.hidden = true;
+        return;
+    }
+
+    const { payload } = res;
+    const host = getHostname(payload.url);
+    const name = payload.filename || host || payload.url;
+    Object.assign(qs<HTMLElement>('#handoff-filename'), { textContent: name, title: name });
+    const submeta = [host, formatFileSize(payload.fileSize)].filter(Boolean).join(' · ');
+    qs<HTMLElement>('#handoff-submeta').textContent = submeta;
+    reopenBtn.addEventListener('click', () => presentDownloadHandoff(payload));
+    if (!res.alreadyPresented) presentDownloadHandoff(payload);
+}
+
 async function init() {
     localizeDocument();
+    const handoffId = new URLSearchParams(window.location.search).get('handoff');
+    if (handoffId) return initHandoffMode(handoffId);
+
     bindEvents();
     await loadState();
     render();

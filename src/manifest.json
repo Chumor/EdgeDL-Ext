@@ -11,7 +11,7 @@
         "32": "assets/logo-32.png",
         "128": "assets/logo.png"
     },
-    "permissions": ["storage", "tabs"],
+    "permissions": ["storage", "tabs", "downloads", "webRequest"],
     "host_permissions": ["<all_urls>"],
     "background": {
         "service_worker": "src/background.js",
