@@ -49,6 +49,12 @@ const downloaderOptions = [
         description: 'Free Download Manager',
     },
     {
+        label: 'MDM',
+        value: DOWNLOADERS.MDM,
+        icon: downloaderIcons.MDM,
+        description: 'Mister Download Manager',
+    },
+    {
         label: 'Aria2 RPC',
         value: ARIA2_DOWNLOADER_VALUE,
         icon: downloaderIcons.ARIA2,

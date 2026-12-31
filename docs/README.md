@@ -14,7 +14,7 @@
 ## Core Features
 
 - **Download takeover:** Send download requests to supported external download managers based on your configuration, or leave them to Edge.
-- **Downloader support:** Supports 1DM, 1DM+, ADM, ABDM, FDM and aria2 RPC.
+- **Downloader support:** Supports 1DM, 1DM+, ADM, ABDM, FDM, MDM (Mister Download Manager) and aria2 RPC.
 - **Handling strategies:**
   - **Default handling:** Specify the default target for download requests.
   - **Ask on download:** Choose an external downloader or Edge before each download.
@@ -33,6 +33,7 @@
 | ADM | `com.dv.adm` |
 | ABDM | `com.abdownloadmanager` |
 | FDM | `org.freedownloadmanager.fdm` |
+| MDM | `com.misterdownloadmanager.android` |
 | Aria2 RPC | Use aria2 RPC through `aria2.addUri` |
 | Edge | Do not take over the download; let Microsoft Edge handle it |
 
