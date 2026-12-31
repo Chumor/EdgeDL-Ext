@@ -118,6 +118,9 @@ function createPickerContent(shadow: ShadowRoot, downloadUrl: string) {
     const background = document.createElement('div');
     background.className = 'edgedl-bg';
 
+    const viewport = document.createElement('div');
+    viewport.className = 'edgedl-viewport';
+
     const card = document.createElement('div');
     card.className = 'edgedl-card';
     applyLocaleDirection(card);
@@ -168,7 +171,8 @@ function createPickerContent(shadow: ShadowRoot, downloadUrl: string) {
 
     label.append(checkbox, labelText);
     card.append(heading, versionTag, copyButton, options, label);
-    shadow.append(background, card);
+    viewport.appendChild(card);
+    shadow.append(background, viewport);
 }
 
 export async function showDownloadPicker(
@@ -190,21 +194,33 @@ export async function showDownloadPicker(
 
     document.documentElement.appendChild(picker);
 
+    const visualViewport = window.visualViewport;
     const layoutPicker = () => {
         const vvp = window.visualViewport;
+        const left = vvp ? vvp.offsetLeft : 0;
+        const top = vvp ? vvp.offsetTop : 0;
         const w = vvp ? vvp.width : document.documentElement.clientWidth;
         const h = vvp ? vvp.height : document.documentElement.clientHeight;
+        const viewport = shadow.querySelector('.edgedl-viewport') as HTMLDivElement | null;
+        if (viewport) {
+            viewport.style.left = `${left}px`;
+            viewport.style.top = `${top}px`;
+            viewport.style.width = `${w}px`;
+            viewport.style.height = `${h}px`;
+        }
         const card = shadow.querySelector('.edgedl-card') as HTMLDivElement | null;
         if (card) {
-            card.style.maxWidth = w - 32 + 'px';
-            card.style.maxHeight = Math.max(0, h - 32) + 'px';
+            card.style.maxWidth = `${Math.max(0, w - 32)}px`;
+            card.style.maxHeight = `${Math.max(0, h - 32)}px`;
         }
     };
     layoutPicker();
 
-    if (window.visualViewport) {
-        window.visualViewport.addEventListener('resize', layoutPicker);
-        window.visualViewport.addEventListener('scroll', layoutPicker);
+    if (visualViewport) {
+        visualViewport.addEventListener('resize', layoutPicker);
+        visualViewport.addEventListener('scroll', layoutPicker);
+    } else {
+        window.addEventListener('resize', layoutPicker);
     }
 
     const style = document.createElement('style');
@@ -213,9 +229,6 @@ export async function showDownloadPicker(
             all: initial;
             position: fixed;
             inset: 0;
-            display: flex;
-            justify-content: center;
-            align-items: center;
             z-index: 2147483647;
             pointer-events: none;
             contain: layout style paint;
@@ -250,6 +263,18 @@ export async function showDownloadPicker(
             animation: edgedl-fade-in var(--edgedl-fade-duration) var(--edgedl-fade-easing) both;
             pointer-events: auto;
             will-change: opacity;
+        }
+
+        .edgedl-viewport {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            pointer-events: none;
         }
 
         :host(.initializing) .edgedl-bg,
@@ -616,9 +641,11 @@ export async function showDownloadPicker(
         if (removed) return;
         removed = true;
         window.clearTimeout(copyFeedbackTimeoutId);
-        if (window.visualViewport) {
-            window.visualViewport.removeEventListener('resize', layoutPicker);
-            window.visualViewport.removeEventListener('scroll', layoutPicker);
+        if (visualViewport) {
+            visualViewport.removeEventListener('resize', layoutPicker);
+            visualViewport.removeEventListener('scroll', layoutPicker);
+        } else {
+            window.removeEventListener('resize', layoutPicker);
         }
         picker.remove();
         window.dispatchEvent(new CustomEvent('edgedl:picker-closed'));
