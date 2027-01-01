@@ -1,6 +1,10 @@
 import { showDownloadPicker } from '@/pages/components/download-picker';
 import { showToast } from '@/pages/components/toast';
-import { cancelNativeDownload, presentDownloadHandoff } from '@/pages/components/download-handoff';
+import {
+    cancelNativeDownload,
+    presentDownloadHandoff,
+    resumeNativeDownload,
+} from '@/pages/components/download-handoff';
 import {
     DOWNLOAD_CLICK_TARGET_SELECTOR,
     DOWNLOAD_CONTROL_SELECTOR,
@@ -34,6 +38,7 @@ import {
     getHostnameFromUrl,
     isPrivateOrLocalHost,
     planContentHandoffExecution,
+    runDirectIntentLaunch,
 } from '@/pkg/core/smart-intercept';
 import { DEFAULT_DOWNLOADER_KEY, HANDOFF_MODE_KEY, SMART_INTERCEPTION_KEY } from '@/pkg/services/config';
 
@@ -118,6 +123,19 @@ function allowPageNavigation(url: string) {
     });
 }
 
+function resumePayloadInEdge(payload: msg.DownloadHandoffPayload) {
+    const downloadId = payload.downloadId;
+    payload.downloadId = undefined;
+    void resumeNativeDownload(payload.url, payload.filename, {
+        downloadId,
+        handoffId: payload.id,
+        onFallback: async () => {
+            await allowPageNavigation(payload.url);
+            location.href = payload.url;
+        },
+    });
+}
+
 function presentPageHandoff(payload: msg.DownloadHandoffPayload, forcePicker = false, onComplete?: () => void) {
     if (!payload.referer) payload.referer = location.href;
     presentDownloadHandoff(payload, {
@@ -143,11 +161,25 @@ function releasePayloadDownload(payload: msg.DownloadHandoffPayload) {
     if (id !== undefined) void cancelNativeDownload(id, payload.id);
 }
 
+const pendingDirectLaunches = new Map<string, { cancel: () => void; payload: msg.DownloadHandoffPayload }>();
+
 const promptQueue = new HandoffPromptQueue<QueuedHandoff>({
     maxPending: 10,
+    onError: (item, error) => {
+        console.error('[EdgeDL] Failed to present queued download handoff', error);
+        resumePayloadInEdge(item.payload);
+    },
     onEvict: (item) => releasePayloadDownload(item.payload),
     onPresent: (item, done) => {
-        const show = () => presentPageHandoff(item.payload, item.forcePicker, done);
+        const show = () => {
+            try {
+                presentPageHandoff(item.payload, item.forcePicker, done);
+            } catch (error: unknown) {
+                console.error('[EdgeDL] Failed to show download handoff', error);
+                resumePayloadInEdge(item.payload);
+                done();
+            }
+        };
         if (!document.getElementById('edgedl-picker')) return show();
         window.addEventListener('edgedl:picker-closed', show, { once: true });
     },
@@ -164,49 +196,41 @@ function attemptDirectIntentLaunch(
     method: 'location' | 'tabs-update',
     fallbackToCard: boolean,
 ) {
-    let appTookFocus = false;
-    let fallbackTimer = 0;
-
-    const cleanup = () => {
-        window.clearTimeout(fallbackTimer);
-        document.removeEventListener('visibilitychange', onVisibilityChange);
-        window.removeEventListener('blur', onWindowBlur);
-    };
-    const onFocusLoss = () => {
-        appTookFocus = true;
-        cleanup();
-        releasePayloadDownload(payload);
-    };
-    const onVisibilityChange = () => document.visibilityState === 'hidden' && onFocusLoss();
-    const onWindowBlur = () => !document.hasFocus() && onFocusLoss();
-    const triggerFallback = () => {
-        cleanup();
-        if (fallbackToCard && !appTookFocus && document.visibilityState === 'visible') enqueuePageHandoff(payload);
-        else if (!appTookFocus) releasePayloadDownload(payload);
-    };
-
-    if (fallbackToCard) {
-        document.addEventListener('visibilitychange', onVisibilityChange);
-        window.addEventListener('blur', onWindowBlur);
-        fallbackTimer = window.setTimeout(triggerFallback, DIRECT_LAUNCH_FALLBACK_DELAY_MS);
+    const directMsg = { packageName, source: EDGEDL_MESSAGE_SOURCE, type: 'launch-intent-direct', url: payload.url };
+    if (!fallbackToCard || document.visibilityState === 'visible') {
+        showToast(getMessage('launchingDownloader', launcherKey));
     }
 
-    showToast(getMessage('launchingDownloader', launcherKey));
-    const tryLocationLaunch = () => {
-        try {
+    let settled = false;
+    const handle = runDirectIntentLaunch({
+        delayMs: DIRECT_LAUNCH_FALLBACK_DELAY_MS,
+        fallbackToCard,
+        isVisible: () => document.visibilityState === 'visible',
+        launchLocation: () => {
             openDownloader(payload.url, launcherKey);
-        } catch (error: unknown) {
-            console.error('[EdgeDL] Direct intent launch failed', error);
-            triggerFallback();
-        }
-    };
-
-    if (method === 'location') return tryLocationLaunch();
-
-    const directMsg = { packageName, source: EDGEDL_MESSAGE_SOURCE, type: 'launch-intent-direct', url: payload.url };
-    void sendRuntimeMessage<msg.LaunchIntentDirectResponse>(directMsg)
-        .catch(() => null)
-        .then((res) => !res?.ok && !appTookFocus && tryLocationLaunch());
+            if (!fallbackToCard) releasePayloadDownload(payload);
+        },
+        launchViaTabsUpdate: async () => {
+            const res = await sendRuntimeMessage<msg.LaunchIntentDirectResponse>(directMsg).catch(() => null);
+            const ok = res?.ok === true;
+            if (ok && !fallbackToCard) releasePayloadDownload(payload);
+            return ok;
+        },
+        method,
+        onFallback: () => {
+            settled = true;
+            pendingDirectLaunches.delete(payload.id);
+            enqueuePageHandoff(payload);
+        },
+        onLaunchErrorWithoutFallback: () => {
+            settled = true;
+            pendingDirectLaunches.delete(payload.id);
+            resumePayloadInEdge(payload);
+        },
+    });
+    if (!settled && fallbackToCard) {
+        pendingDirectLaunches.set(payload.id, { cancel: handle.cancel, payload });
+    }
 }
 
 function handleDownloadHandoff(payload: msg.DownloadHandoffPayload) {
@@ -409,6 +433,11 @@ function attachStorageChangeListener() {
 
 function attachPageUnloadCleanup() {
     window.addEventListener('pagehide', () => {
+        for (const pending of pendingDirectLaunches.values()) {
+            pending.cancel();
+            releasePayloadDownload(pending.payload);
+        }
+        pendingDirectLaunches.clear();
         for (const item of promptQueue.drain()) releasePayloadDownload(item.payload);
     });
 }

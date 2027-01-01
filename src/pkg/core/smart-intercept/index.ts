@@ -305,7 +305,8 @@ export class RequestMetadataTracker {
         if (matches.length > 1) {
             const tabIds = new Set(matches.map((entry) => entry.tabId));
             const methods = new Set(matches.map((entry) => entry.method.toUpperCase()));
-            if (tabIds.size > 1 || methods.size > 1 || tabIds.has(-1)) {
+            const finalUrls = new Set(matches.map((entry) => entry.finalUrl));
+            if (tabIds.size > 1 || methods.size > 1 || finalUrls.size > 1 || tabIds.has(-1)) {
                 return { ambiguous: true, metadata: null };
             }
         }
@@ -503,16 +504,12 @@ export function planInterceptedDownloadHandoff(input: {
         };
     }
     if (input.hasWebTab) return { handoffMode: input.handoffMode, strategy: 'web-tab-handoff' as const };
-    if (input.isAria2) {
-        return {
-            strategy: (input.handoffMode === 'always' || input.isPrivateHost
-                ? 'standalone-handoff'
-                : 'aria2-background') as 'aria2-background' | 'standalone-handoff',
-        };
+    if (input.handoffMode !== 'never' || (input.isAria2 && input.isPrivateHost)) {
+        return { strategy: 'standalone-handoff' as const };
     }
     return {
-        strategy: (input.handoffMode === 'never' ? 'direct-tab-intent' : 'standalone-handoff') as
-            'direct-tab-intent' | 'standalone-handoff',
+        strategy: (input.isAria2 ? 'aria2-background' : 'direct-tab-intent') as
+            'aria2-background' | 'direct-tab-intent',
     };
 }
 
@@ -556,6 +553,15 @@ export async function cancelNativeDownloadWithApi(api: NativeDownloadsApi, id: n
     return true;
 }
 
+const isDownloadRunningOrComplete = (item?: Pick<BrowserDownloadItemLike, 'paused' | 'state'>) =>
+    Boolean(item && (item.state === 'complete' || (item.state === 'in_progress' && item.paused === false)));
+
+export async function cancelPausedDownloadWithApi(api: NativeDownloadsApi, id: number): Promise<boolean> {
+    const item = typeof api.search === 'function' ? (await api.search({ id }).catch(() => []))[0] : undefined;
+    if (isDownloadRunningOrComplete(item)) return false;
+    return cancelNativeDownloadWithApi(api, id);
+}
+
 export async function holdNativeDownload(
     api: NativeDownloadsApi,
     id: number,
@@ -581,13 +587,13 @@ export async function resumeOrRestartNativeDownload(
     input: { downloadId?: number; filename?: string; url: string },
 ): Promise<{ ok: true; resumed: boolean } | { error: string; ok: false }> {
     if (!isHttpDownloadUrl(input.url)) return { error: 'Invalid download URL', ok: false };
-    if (typeof input.downloadId === 'number' && typeof api.resume === 'function') {
+    if (typeof input.downloadId === 'number') {
         const pre =
             typeof api.search === 'function'
                 ? (await api.search({ id: input.downloadId }).catch(() => []))[0]
                 : undefined;
-        if (pre?.state === 'complete') return { ok: true, resumed: true };
-        if (!pre || isNativeDownloadPaused(true, pre)) {
+        if (isDownloadRunningOrComplete(pre)) return { ok: true, resumed: true };
+        if (typeof api.resume === 'function' && (!pre || isNativeDownloadPaused(true, pre))) {
             const resumed = await api.resume(input.downloadId).then(
                 () => true,
                 () => false,
@@ -602,7 +608,8 @@ export async function resumeOrRestartNativeDownload(
                 }
             }
         }
-        await cancelNativeDownloadWithApi(api, input.downloadId);
+        if (pre?.state === 'interrupted') await api.erase?.({ id: input.downloadId }).catch(() => {});
+        else await cancelNativeDownloadWithApi(api, input.downloadId);
     }
     if (typeof api.download !== 'function') return { error: 'Downloads API is unavailable', ok: false };
     const safeName = sanitizeDownloadFilename(input.filename);
@@ -658,19 +665,104 @@ export class PausedDownloadTracker {
     }
 }
 
+export function createSingleSettlement<T>(onSettle: (value: T) => void) {
+    let settled = false;
+    return {
+        isSettled: () => settled,
+        settle: (value: T) => {
+            if (settled) return false;
+            settled = true;
+            onSettle(value);
+            return true;
+        },
+    };
+}
+
+export function runDirectIntentLaunch(options: {
+    clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+    delayMs: number;
+    fallbackToCard: boolean;
+    isVisible: () => boolean;
+    launchLocation: () => void;
+    launchViaTabsUpdate?: () => Promise<boolean>;
+    method: 'location' | 'tabs-update';
+    onFallback: () => void;
+    onLaunchErrorWithoutFallback?: () => void;
+    setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+}) {
+    const schedule = options.setTimer ?? setTimeout;
+    const cancel = options.clearTimer ?? clearTimeout;
+    let settled = false;
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+
+    const triggerFallback = () => {
+        if (timerId !== undefined) {
+            cancel(timerId);
+            timerId = undefined;
+        }
+        if (settled) return;
+        settled = true;
+        if (options.fallbackToCard) options.onFallback();
+        else options.onLaunchErrorWithoutFallback?.();
+    };
+
+    // If the originating tab is already hidden in Auto mode (e.g. countdown finished after tab switch),
+    // enqueue the fallback card immediately without canceling the paused download.
+    if (options.fallbackToCard && !options.isVisible()) {
+        triggerFallback();
+        return { cancel: () => {} };
+    }
+
+    if (options.fallbackToCard) {
+        timerId = schedule(triggerFallback, options.delayMs);
+    }
+
+    const tryLocationLaunch = () => {
+        try {
+            options.launchLocation();
+        } catch {
+            triggerFallback();
+        }
+    };
+
+    if (options.method === 'location' || !options.launchViaTabsUpdate) {
+        tryLocationLaunch();
+    } else {
+        void options
+            .launchViaTabsUpdate()
+            .catch(() => false)
+            .then((ok) => {
+                if (!ok && !settled) tryLocationLaunch();
+            });
+    }
+
+    return {
+        cancel: () => {
+            if (timerId !== undefined) {
+                cancel(timerId);
+                timerId = undefined;
+            }
+            settled = true;
+        },
+    };
+}
+
 export class HandoffPromptQueue<T extends { downloadId?: number; id: string }> {
     private active: T | null = null;
     private readonly pending: T[] = [];
     private readonly maxPending: number;
+    private readonly onError?: (item: T, error: unknown) => void;
     private readonly onEvict?: (item: T) => void;
-    private readonly onPresent: (item: T, done: () => void) => void;
+    private readonly onPresent: (item: T, done: () => void) => Promise<void> | void;
 
     constructor(options: {
         maxPending?: number;
+        onError?: (item: T, error: unknown) => void;
         onEvict?: (item: T) => void;
-        onPresent: (item: T, done: () => void) => void;
+        onPresent: (item: T, done: () => void) => Promise<void> | void;
     }) {
         this.maxPending = options.maxPending ?? 10;
+        this.onError = options.onError;
         this.onEvict = options.onEvict;
         this.onPresent = options.onPresent;
     }
@@ -709,12 +801,24 @@ export class HandoffPromptQueue<T extends { downloadId?: number; id: string }> {
     private presentNext(item: T) {
         this.active = item;
         let finished = false;
-        this.onPresent(item, () => {
+        const done = () => {
             if (finished || this.active !== item) return;
             finished = true;
             this.active = null;
             const next = this.pending.shift();
             if (next) this.presentNext(next);
-        });
+        };
+        const fail = (error: unknown) => {
+            this.onError?.(item, error);
+            done();
+        };
+        try {
+            const result = this.onPresent(item, done);
+            if (result && typeof (result as PromiseLike<void>).then === 'function') {
+                void Promise.resolve(result).catch(fail);
+            }
+        } catch (error: unknown) {
+            fail(error);
+        }
     }
 }

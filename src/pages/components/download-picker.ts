@@ -6,7 +6,7 @@ import { storage } from '@/pkg/browser/api';
 import { applyLocaleDirection, getMessage } from '@/pkg/browser/i18n';
 import { ARIA2_DOWNLOADER_VALUE } from '@/pkg/core/aria2';
 import { DEFAULT_DOWNLOADER_KEY, DOWNLOADERS, EDGE_DOWNLOADER_VALUE, getEdgeDLVersion } from '@/pkg/services/config';
-import { formatFileSize } from '@/pkg/core/smart-intercept';
+import { createSingleSettlement, formatFileSize } from '@/pkg/core/smart-intercept';
 import { downloaderIcons } from './assets/icons';
 
 export interface ExternalDownloadPickerResult {
@@ -19,6 +19,7 @@ export interface EdgeDownloadPickerResult {
 }
 
 export interface CancelDownloadPickerResult {
+    reason?: 'error' | 'user';
     type: 'cancel';
 }
 
@@ -581,6 +582,44 @@ export async function showDownloadPicker(
     shadow.appendChild(style);
 
     let copyFeedbackTimeoutId = 0;
+    let removed = false;
+    const settlement = createSingleSettlement<DownloadPickerResult>((result) => {
+        shadow.querySelectorAll<HTMLButtonElement>('.edgedl-options button').forEach((button) => {
+            button.disabled = true;
+        });
+        callback(result);
+    });
+
+    function cleanupPicker() {
+        if (removed) return;
+        removed = true;
+        window.clearTimeout(copyFeedbackTimeoutId);
+        if (visualViewport) {
+            visualViewport.removeEventListener('resize', layoutPicker);
+            visualViewport.removeEventListener('scroll', layoutPicker);
+        } else {
+            window.removeEventListener('resize', layoutPicker);
+        }
+        picker.remove();
+        pickerOptions.onClosed?.();
+        window.dispatchEvent(new CustomEvent('edgedl:picker-closed'));
+    }
+
+    function gotoClose(cancelled = true) {
+        if (picker.classList.contains('closing')) return;
+        if (cancelled) settlement.settle({ reason: 'user', type: 'cancel' });
+        picker.classList.add('closing');
+
+        const card = shadow.querySelector('.edgedl-card') as HTMLDivElement | null;
+        const onAnimationEnd = (event: AnimationEvent) => {
+            if (!card || event.target !== card) return;
+            card.removeEventListener('animationend', onAnimationEnd);
+            cleanupPicker();
+        };
+
+        card?.addEventListener('animationend', onAnimationEnd);
+        window.setTimeout(cleanupPicker, 260);
+    }
 
     try {
         const copyButton = shadow.querySelector('.edgedl-copy-button') as HTMLButtonElement | null;
@@ -636,6 +675,7 @@ export async function showDownloadPicker(
         // 点击唤起
         shadow.querySelectorAll<HTMLButtonElement>('.edgedl-options button').forEach((btn) => {
             btn.addEventListener('click', () => {
+                if (settlement.isSettled() || picker.classList.contains('closing')) return;
                 const pkg = btn.dataset.pkg || '';
                 const selectedButton = shadow.querySelector<HTMLButtonElement>('button.selected');
                 selectedButton?.setAttribute('aria-pressed', 'false');
@@ -650,54 +690,18 @@ export async function showDownloadPicker(
                     });
                 }
 
-                if (pkg === EDGE_DOWNLOADER_VALUE) {
-                    callback({ type: 'edge' });
-                } else {
-                    callback({ packageName: pkg, type: 'external' });
-                }
-
+                settlement.settle(
+                    pkg === EDGE_DOWNLOADER_VALUE ? { type: 'edge' } : { packageName: pkg, type: 'external' },
+                );
                 gotoClose(false);
             });
         });
 
+        shadow.querySelector('.edgedl-bg')?.addEventListener('click', () => gotoClose());
         picker.classList.remove('initializing');
     } catch (error) {
         console.error('[EdgeDL] Failed to initialize download picker', error);
+        settlement.settle({ reason: 'error', type: 'cancel' });
         cleanupPicker();
-        callback({ type: 'cancel' });
     }
-
-    let removed = false;
-    function cleanupPicker() {
-        if (removed) return;
-        removed = true;
-        window.clearTimeout(copyFeedbackTimeoutId);
-        if (visualViewport) {
-            visualViewport.removeEventListener('resize', layoutPicker);
-            visualViewport.removeEventListener('scroll', layoutPicker);
-        } else {
-            window.removeEventListener('resize', layoutPicker);
-        }
-        picker.remove();
-        pickerOptions.onClosed?.();
-        window.dispatchEvent(new CustomEvent('edgedl:picker-closed'));
-    }
-
-    function gotoClose(cancelled = true) {
-        if (picker.classList.contains('closing')) return;
-        if (cancelled) callback({ type: 'cancel' });
-        picker.classList.add('closing');
-
-        const card = shadow.querySelector('.edgedl-card') as HTMLDivElement | null;
-        const onAnimationEnd = (event: AnimationEvent) => {
-            if (!card || event.target !== card) return;
-            card.removeEventListener('animationend', onAnimationEnd);
-            cleanupPicker();
-        };
-
-        card?.addEventListener('animationend', onAnimationEnd);
-        window.setTimeout(cleanupPicker, 260);
-    }
-
-    shadow.querySelector('.edgedl-bg')?.addEventListener('click', () => gotoClose());
 }

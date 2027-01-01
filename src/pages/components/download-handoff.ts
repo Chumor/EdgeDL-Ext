@@ -12,7 +12,7 @@ import {
 } from '@/pkg/browser/messages';
 import { ARIA2_DOWNLOADER_VALUE } from '@/pkg/core/aria2';
 import { openDownload } from '@/pkg/core/download';
-import { formatFileSize, getHostnameFromUrl } from '@/pkg/core/smart-intercept';
+import { createSingleSettlement, formatFileSize, getHostnameFromUrl } from '@/pkg/core/smart-intercept';
 import { DOWNLOADERS } from '@/pkg/services/config';
 import {
     type CopyButtonState,
@@ -219,18 +219,33 @@ export function presentDownloadHandoff(
             resolveClosed = resolve;
         });
         let action: Promise<boolean> = Promise.resolve(true);
-        void showDownloadPicker(
-            (selected) => {
+        const settlement = createSingleSettlement(
+            (selected: Parameters<Parameters<typeof showDownloadPicker>[0]>[0]) => {
                 if (selected.type === 'edge') useEdge();
                 else if (selected.type === 'external') action = launch(selected.packageName);
+                else if (selected.reason === 'error') useEdge();
                 else cancelPaused();
             },
-            { ...meta, onClosed: () => resolveClosed?.() },
-        ).then(async () => {
-            await closed;
-            if (await action) finishItem();
-            else presentDownloadHandoff(payload, { ...options, forcePicker: false });
-        });
+        );
+        void Promise.resolve()
+            .then(() =>
+                showDownloadPicker((selected) => settlement.settle(selected), {
+                    ...meta,
+                    onClosed: () => resolveClosed?.(),
+                }),
+            )
+            .then(async () => {
+                await closed;
+                if (await action) finishItem();
+                else presentDownloadHandoff(payload, { ...options, forcePicker: false });
+            })
+            .catch((error: unknown) => {
+                console.error('[EdgeDL] Failed to present download picker', error);
+                document.getElementById('edgedl-picker')?.remove();
+                resolveClosed?.();
+                settlement.settle({ reason: 'error', type: 'cancel' });
+                finishItem();
+            });
     };
 
     const pkg = payload.defaultDownloader;

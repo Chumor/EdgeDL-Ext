@@ -354,6 +354,25 @@ test('deduplicates by download ID, isolates concurrent same-URL metadata, preven
     addHeaders(sameTabGet, shared, { cd: att('second.zip'), now: 1_010, requestId: 'sg2', tabId: 4 });
     assert.equal(sameTabGet.lookupMatch([shared], { consume: true, now: 1_020 }).metadata?.filename, 'second.zip');
 
+    // Same-tab GET redirects to different finalUrls are ambiguous when item.finalUrl is empty,
+    // but resolve cleanly when item.finalUrl uniquely identifies one target.
+    const sameTabSplit = new si.RequestMetadataTracker();
+    const dlEntry = 'https://site.example.com/dl';
+    const fileA = 'https://cdn.example.com/files/file-a.apk';
+    const fileB = 'https://cdn.example.com/files/file-b.apk';
+    addRedirect(sameTabSplit, dlEntry, fileA, { now: 1_000, requestId: 'st1', tabId: 8 });
+    addHeaders(sameTabSplit, fileA, { cd: att('file-a.apk'), now: 1_005, requestId: 'st1', tabId: 8 });
+    addRedirect(sameTabSplit, dlEntry, fileB, { now: 1_010, requestId: 'st2', tabId: 8 });
+    addHeaders(sameTabSplit, fileB, { cd: att('file-b.apk'), now: 1_015, requestId: 'st2', tabId: 8 });
+    assert.deepEqual(sameTabSplit.lookupMatch(['', dlEntry], { consume: true, now: 1_020 }), {
+        ambiguous: true,
+        metadata: null,
+    });
+    assert.equal(
+        sameTabSplit.lookupMatch([fileA, dlEntry], { consume: true, now: 1_020 }).metadata?.filename,
+        'file-a.apk',
+    );
+
     // Distinct finalUrl still disambiguates a redirected download from an unredirected landing hit.
     const splitFinal = new si.RequestMetadataTracker();
     const go = 'https://site.example.com/go';
@@ -423,11 +442,13 @@ test('plans background and content handoff across auto, always, never, Ask every
         });
     }
 
+    // Without a web tab, Auto also requires confirmation via standalone-handoff for Aria2; only Never submits directly.
     const bgAriaCases: Array<[HandoffMode, boolean, string]> = [
-        ['auto', false, 'aria2-background'],
-        ['never', false, 'aria2-background'],
-        ['always', false, 'standalone-handoff'],
+        ['auto', false, 'standalone-handoff'],
         ['auto', true, 'standalone-handoff'],
+        ['always', false, 'standalone-handoff'],
+        ['never', false, 'aria2-background'],
+        ['never', true, 'standalone-handoff'],
     ];
     for (const [handoffMode, isPrivateHost, strategy] of bgAriaCases) {
         assert.equal(planBg({ ...ariaBg, handoffMode, isPrivateHost }).strategy, strategy);
@@ -478,7 +499,7 @@ test('plans background and content handoff across auto, always, never, Ask every
     ]);
 });
 
-test('resolves short-lived target=_blank tabs cleanly via opener tab, settled retry, and rel=noreferrer pause', () => {
+test('resolves short-lived target=_blank tabs cleanly via opener tab, settled retry, and absent sourceTab isolation', () => {
     const blank = { id: 30, url: 'about:blank' };
     const candidates = [blank, { id: 12, url: MF_PAGE }, blank, { id: 99, url: 'edge://newtab/' }];
     assert.deepEqual(si.collectHandoffTabCandidateIds(candidates), [12]);
@@ -487,9 +508,13 @@ test('resolves short-lived target=_blank tabs cleanly via opener tab, settled re
     assert.deepEqual(retryRes, [true, true, true, false]);
     const pauseOpts = { blockedHosts: ['www.mediafire.com'], openerTabUrl: MF_PAGE, sourceTabUrl: 'about:blank' };
     expectIgnore({ finalUrl: MF_CDN, mime: MIME_APK, referrer: '', url: MF_CDN }, 'site-paused', pauseOpts);
+
+    // When sourceTab is gone, no unrelated active tab opener is supplied for site rules or referrer.
+    const goneSourceOpts = { blockedHosts: ['www.mediafire.com'], openerTabUrl: undefined, sourceTabUrl: undefined };
+    expectIntercept({ finalUrl: MF_CDN, mime: MIME_APK, referrer: '', url: MF_CDN }, { referer: '' }, goneSourceOpts);
 });
 
-test('pauses and resumes native downloads for Use Edge, cancels on external/dismiss/tab-close, and falls back safely', async () => {
+test('pauses and resumes native downloads for Use Edge, preserves manually resumed/completed items, and falls back safely', async () => {
     assert.equal(
         si.shouldPauseBeforeHandoff({
             defaultDownloader: null,
@@ -505,6 +530,16 @@ test('pauses and resumes native downloads for Use Edge, cancels on external/dism
             handoffMode: 'auto',
             isAria2: false,
             isIntentDownloader: true,
+        }),
+        true,
+    );
+    assert.equal(
+        si.shouldPauseBeforeHandoff({
+            defaultDownloader: 'aria2-rpc',
+            handoffMode: 'auto',
+            isAria2: true,
+            isIntentDownloader: false,
+            isPrivateHost: false,
         }),
         true,
     );
@@ -544,6 +579,8 @@ test('pauses and resumes native downloads for Use Edge, cancels on external/dism
             downloadRejectFilename?: boolean;
             failPause?: boolean;
             failResume?: boolean;
+            initialPaused?: boolean;
+            initialState?: 'complete' | 'in_progress' | 'interrupted';
             noPause?: boolean;
             postPauseState?: 'complete' | 'in_progress' | 'interrupted';
             postResumePaused?: boolean;
@@ -551,8 +588,8 @@ test('pauses and resumes native downloads for Use Edge, cancels on external/dism
         } = {},
     ) => {
         const calls: string[] = [];
-        let state: 'complete' | 'in_progress' | 'interrupted' = 'in_progress';
-        let paused = false;
+        let state: 'complete' | 'in_progress' | 'interrupted' = opts.initialState ?? 'in_progress';
+        let paused = opts.initialPaused ?? false;
         const api: si.NativeDownloadsApi = {
             cancel: async (id) => {
                 calls.push(`cancel:${id}`);
@@ -598,13 +635,35 @@ test('pauses and resumes native downloads for Use Edge, cancels on external/dism
     assert.deepEqual(r1, { ok: true, resumed: true });
     assert.deepEqual(m1.calls, ['pause:10', 'resume:10']);
 
-    // 2. Pause -> Cancel (external downloader / dismiss / tab close) cancels and erases cleanly.
+    // 2. Manually resumed (in_progress + paused: false) or already completed download is kept untouched.
+    const mRunning = makeMockApi({ initialPaused: false, initialState: 'in_progress' });
+    const rRunning = await si.resumeOrRestartNativeDownload(mRunning.api, new si.DownloadBypassRegistry(), {
+        downloadId: 16,
+        filename: 'app.apk',
+        url: MF_CDN,
+    });
+    assert.deepEqual(rRunning, { ok: true, resumed: true });
+    assert.deepEqual(mRunning.calls, []);
+    assert.equal(await si.cancelPausedDownloadWithApi(mRunning.api, 16), false);
+    assert.deepEqual(mRunning.calls, []);
+
+    const mComplete = makeMockApi({ initialPaused: false, initialState: 'complete' });
+    const rComplete = await si.resumeOrRestartNativeDownload(mComplete.api, new si.DownloadBypassRegistry(), {
+        downloadId: 17,
+        filename: 'app.apk',
+        url: MF_CDN,
+    });
+    assert.deepEqual(rComplete, { ok: true, resumed: true });
+    assert.deepEqual(mComplete.calls, []);
+    assert.equal(await si.cancelPausedDownloadWithApi(mComplete.api, 17), false);
+
+    // 3. Pause -> Cancel (external downloader / dismiss / tab close) cancels and erases cleanly.
     const m2 = makeMockApi();
     assert.equal(await si.holdNativeDownload(m2.api, 11, true), 'paused');
-    assert.equal(await si.cancelNativeDownloadWithApi(m2.api, 11), true);
+    assert.equal(await si.cancelPausedDownloadWithApi(m2.api, 11), true);
     assert.deepEqual(m2.calls, ['pause:11', 'cancel:11', 'erase:11']);
 
-    // 3. Pause -> Resume fails -> cancels stuck item and falls back to bypass + downloads.download (with filename retry).
+    // 4. Pause -> Resume fails -> cancels stuck item and falls back to bypass + downloads.download (with filename retry).
     const m3 = makeMockApi({ downloadRejectFilename: true, failResume: true });
     const reg3 = new si.DownloadBypassRegistry();
     assert.equal(await si.holdNativeDownload(m3.api, 12, true), 'paused');
@@ -617,7 +676,7 @@ test('pauses and resumes native downloads for Use Edge, cancels on external/dism
     assert.deepEqual(m3.calls, ['pause:12', 'resume:12', 'cancel:12', 'erase:12', 'download:app.apk', 'download:']);
     assert.equal(reg3.consumeAllowedNativeDownload([MF_CDN]), true);
 
-    // 4. Fallback when pause is unavailable, throws, doesn't pause, isn't resumable, or preferPause is false.
+    // 5. Fallback when pause is unavailable, throws, doesn't pause, isn't resumable, or preferPause is false.
     for (const cfgOpt of [{ noPause: true }, { failPause: true }, { stayUnpaused: true }, { canResume: false }]) {
         const m = makeMockApi(cfgOpt);
         assert.equal(await si.holdNativeDownload(m.api, 13, true), 'canceled');
@@ -627,12 +686,12 @@ test('pauses and resumes native downloads for Use Edge, cancels on external/dism
     assert.equal(await si.holdNativeDownload(mNever.api, 14, false), 'canceled');
     assert.deepEqual(mNever.calls, ['cancel:14', 'erase:14']);
 
-    // 5. Already-completed download before pause returns 'failed' without erasing.
+    // 6. Already-completed download before pause returns 'failed' without erasing.
     const mDone = makeMockApi({ postPauseState: 'complete' });
     assert.equal(await si.holdNativeDownload(mDone.api, 15, true), 'failed');
     assert.deepEqual(mDone.calls, ['pause:15']);
 
-    // 6. PausedDownloadTracker tracks per-tab ownership, release on resume, and TTL expiry.
+    // 7. PausedDownloadTracker tracks per-tab ownership, release on resume, and TTL expiry.
     const pt = new si.PausedDownloadTracker();
     pt.track(21, 'h1', 5, 1_000);
     pt.track(22, 'h2', undefined, 1_100);
@@ -643,8 +702,88 @@ test('pauses and resumes native downloads for Use Edge, cancels on external/dism
     assert.deepEqual(pt.releaseExpired(500, 2_000), [23]);
 });
 
-test('queues concurrent same-tab handoff bars (Always) and pickers (Ask every time) in FIFO order', () => {
-    // FIFO queueing for Always (handoff bar) and Ask every time (picker), with deduplication and cap eviction.
+test('preserves paused download and fallback card across tab switch/blur, guards double-tap, and recovers queue on picker failure', async () => {
+    // 1. Direct intent launch in Auto mode keeps paused download and enqueues fallback even if tab switches hidden or blurs.
+    let visible = true;
+    let scheduledFn: (() => void) | undefined;
+    let fallbacks = 0;
+    let canceled = 0;
+    let launches = 0;
+    const payload = { downloadId: 44 };
+    si.runDirectIntentLaunch({
+        clearTimer: () => {
+            scheduledFn = undefined;
+        },
+        delayMs: 450,
+        fallbackToCard: true,
+        isVisible: () => visible,
+        launchLocation: () => {
+            launches += 1;
+        },
+        method: 'location',
+        onFallback: () => {
+            fallbacks += 1;
+        },
+        setTimer: (fn) => {
+            scheduledFn = fn;
+            return 1 as unknown as ReturnType<typeof setTimeout>;
+        },
+    });
+    assert.equal(launches, 1);
+    // Simulate user switching tabs (visibilityState === 'hidden') / window blur before timer fires.
+    visible = false;
+    scheduledFn?.();
+    assert.equal(fallbacks, 1);
+    assert.equal(canceled, 0);
+    assert.equal(payload.downloadId, 44);
+
+    // Tab already hidden when countdown triggers -> immediate fallback without dropping download.
+    let hiddenFallbacks = 0;
+    let hiddenLaunches = 0;
+    si.runDirectIntentLaunch({
+        delayMs: 450,
+        fallbackToCard: true,
+        isVisible: () => false,
+        launchLocation: () => {
+            hiddenLaunches += 1;
+        },
+        method: 'location',
+        onFallback: () => {
+            hiddenFallbacks += 1;
+        },
+    });
+    assert.equal(hiddenFallbacks, 1);
+    assert.equal(hiddenLaunches, 0);
+
+    // Never mode launch error calls onLaunchErrorWithoutFallback instead of losing the download.
+    let neverRecovered = 0;
+    si.runDirectIntentLaunch({
+        delayMs: 450,
+        fallbackToCard: false,
+        isVisible: () => true,
+        launchLocation: () => {
+            throw new Error('blocked');
+        },
+        method: 'location',
+        onFallback: () => {
+            canceled += 1;
+        },
+        onLaunchErrorWithoutFallback: () => {
+            neverRecovered += 1;
+        },
+    });
+    assert.equal(neverRecovered, 1);
+    assert.equal(canceled, 0);
+
+    // 2. Single-settlement guard blocks rapid double-tap on Edge and option+backdrop clicks during closing animation.
+    const selections: string[] = [];
+    const s1 = si.createSingleSettlement<string>((v) => selections.push(v));
+    assert.equal(s1.settle('edge'), true);
+    assert.equal(s1.settle('edge'), false);
+    assert.equal(s1.settle('cancel'), false);
+    assert.deepEqual(selections, ['edge']);
+
+    // 3. FIFO queueing for Always (handoff bar) and Ask every time (picker), with deduplication and cap eviction.
     for (const forcePicker of [false, true]) {
         const shown: string[] = [];
         const evicted: number[] = [];
@@ -681,4 +820,27 @@ test('queues concurrent same-tab handoff bars (Always) and pickers (Ask every ti
         doneFns[2](); // stale done after drain is ignored
         assert.equal(q.size(), 0);
     }
+
+    // 4. Queue recovers cleanly and presents the next download if picker initialization throws or rejects.
+    const failedIds: string[] = [];
+    const presented: string[] = [];
+    let nextDone: (() => void) | undefined;
+    const rq = new si.HandoffPromptQueue<{ downloadId?: number; id: string }>({
+        onError: (item) => failedIds.push(item.id),
+        onPresent: (item, done) => {
+            presented.push(item.id);
+            if (item.id === 'sync-fail') throw new Error('picker init failed');
+            if (item.id === 'async-fail') return Promise.reject(new Error('picker async failed'));
+            nextDone = done;
+        },
+    });
+    rq.enqueue({ downloadId: 101, id: 'sync-fail' });
+    rq.enqueue({ downloadId: 102, id: 'async-fail' });
+    rq.enqueue({ downloadId: 103, id: 'ok-item' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(failedIds, ['sync-fail', 'async-fail']);
+    assert.deepEqual(presented, ['sync-fail', 'async-fail', 'ok-item']);
+    assert.equal(rq.isBusy(), true);
+    nextDone?.();
+    assert.equal(rq.isBusy(), false);
 });

@@ -134,7 +134,7 @@ const tryUpdateTab = (tabId: number, props: chrome.tabs.TabProperties) =>
         () => false,
     );
 const cancelNativeDownload = (id: number) =>
-    hasDownloadsApi() ? si.cancelNativeDownloadWithApi(chrome.downloads, id) : Promise.resolve(false);
+    hasDownloadsApi() ? si.cancelPausedDownloadWithApi(chrome.downloads, id) : Promise.resolve(false);
 
 const clearPendingDownloadId = (handoffId?: string) =>
     handoffId
@@ -333,7 +333,7 @@ async function handleBrowserDownloadCreated(item: chrome.downloads.DownloadItem)
     );
     const urls = [item.finalUrl, requestMeta?.finalUrl, item.url];
     const sourceTab = await getTabSafe(requestMeta?.tabId);
-    const openerTabId = sourceTab ? sourceTab.openerTabId : (await queryActiveTabSafe())?.openerTabId;
+    const openerTabId = sourceTab?.openerTabId;
     const openerTab = await getTabSafe(openerTabId);
 
     const decision = si.evaluateBrowserDownload({
