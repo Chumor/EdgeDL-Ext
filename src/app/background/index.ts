@@ -16,7 +16,7 @@ import * as si from '@/pkg/core/smart-intercept';
 import * as cfg from '@/pkg/services/config';
 import { getErrorMessage } from '@/pkg/utils/error';
 
-type StoredPendingHandoff = msg.DownloadHandoffPayload & { autoPresented?: boolean };
+type StoredPendingHandoff = msg.DownloadHandoffPayload & { autoPresented?: boolean; tabId?: number };
 
 const PENDING_HANDOFF_TTL_MS = 10 * 60 * 1000;
 const SUPPORTED_PACKAGES = new Set<string>(Object.values(cfg.DOWNLOADERS));
@@ -31,6 +31,7 @@ const configCache = {
 
 const requestTracker = new si.RequestMetadataTracker();
 const bypassRegistry = new si.DownloadBypassRegistry();
+const pausedDownloads = new si.PausedDownloadTracker();
 const storageChangedKeys = new Set<string>();
 let configLoadGeneration = 0;
 let activeConfigLoad: Promise<typeof configCache> | null = null;
@@ -132,6 +133,60 @@ const tryUpdateTab = (tabId: number, props: chrome.tabs.TabProperties) =>
         () => true,
         () => false,
     );
+const cancelNativeDownload = (id: number) =>
+    hasDownloadsApi() ? si.cancelNativeDownloadWithApi(chrome.downloads, id) : Promise.resolve(false);
+
+const clearPendingDownloadId = (handoffId?: string) =>
+    handoffId
+        ? runHandoffMutation(async () => {
+              const existing = await readPendingHandoffs();
+              const record = existing[handoffId];
+              if (!record || record.downloadId === undefined) return;
+              const updated = { ...record };
+              delete updated.downloadId;
+              await storage.set(cfg.PENDING_HANDOFFS_KEY, { ...existing, [handoffId]: updated });
+          }).catch(() => {})
+        : Promise.resolve();
+
+async function cancelPausedDownload(downloadId: number, handoffId?: string) {
+    pausedDownloads.release(downloadId);
+    await clearPendingDownloadId(handoffId);
+    return cancelNativeDownload(downloadId);
+}
+
+const bindPendingHandoffTab = (handoffId: string, tabId: number) =>
+    runHandoffMutation(async () => {
+        const existing = await readPendingHandoffs();
+        const record = existing[handoffId];
+        if (!record) return;
+        await storage.set(cfg.PENDING_HANDOFFS_KEY, { ...existing, [handoffId]: { ...record, tabId } });
+    }).catch(() => {});
+
+async function cleanupTabPausedDownloads(tabId: number) {
+    const ids = new Set(pausedDownloads.releaseByTab(tabId));
+    await runHandoffMutation(async () => {
+        const existing = await readPendingHandoffs();
+        let changed = false;
+        const next: Record<string, StoredPendingHandoff> = {};
+        for (const [id, record] of Object.entries(existing)) {
+            if (record?.tabId === tabId) {
+                changed = true;
+                if (typeof record.downloadId === 'number') ids.add(record.downloadId);
+            } else {
+                next[id] = record;
+            }
+        }
+        if (changed) await storage.set(cfg.PENDING_HANDOFFS_KEY, next);
+    }).catch(() => {});
+    if (ids.size === 0) return;
+    await Promise.all([...ids].map((id) => cancelNativeDownload(id)));
+}
+
+async function cleanupExpiredPausedDownloads() {
+    const ids = pausedDownloads.releaseExpired(PENDING_HANDOFF_TTL_MS);
+    if (ids.length === 0) return;
+    await Promise.all(ids.map((id) => cancelNativeDownload(id)));
+}
 
 async function handleLaunchIntentDirect(url: string, packageName: string, senderTabId?: number) {
     if (!si.isHttpDownloadUrl(url) || !SUPPORTED_PACKAGES.has(packageName))
@@ -142,36 +197,29 @@ async function handleLaunchIntentDirect(url: string, packageName: string, sender
     return ok ? { ok: true } : { error: 'Direct intent launch failed', ok: false };
 }
 
-// Chromium forbids custom Referer headers in downloads.download(); single-use tokens already
-// consumed by the initial browser request cannot be re-fetched via a second request.
-async function handleResumeNativeDownload(url: string, filename?: string) {
-    if (!si.isHttpDownloadUrl(url)) return { error: 'Invalid download URL', ok: false };
-    if (!hasDownloadsApi() || typeof chrome.downloads.download !== 'function') {
-        return { error: 'Downloads API is unavailable', ok: false };
-    }
-    const safeName = si.sanitizeDownloadFilename(filename);
-    let lastError: unknown;
-    for (const opts of safeName ? [{ filename: safeName, url }, { url }] : [{ url }]) {
-        bypassRegistry.allowNativeDownload(url);
-        try {
-            await chrome.downloads.download(opts);
-            return { ok: true };
-        } catch (error: unknown) {
-            lastError = error;
-        }
-    }
-    console.error('[EdgeDL] Failed to resume native Edge download', lastError);
-    return { error: getErrorMessage(lastError), ok: false };
+async function handleResumeNativeDownload(url: string, filename?: string, downloadId?: number, handoffId?: string) {
+    if (!hasDownloadsApi()) return { error: 'Downloads API is unavailable', ok: false };
+    if (downloadId !== undefined) pausedDownloads.release(downloadId);
+    await clearPendingDownloadId(handoffId);
+    const res = await si.resumeOrRestartNativeDownload(chrome.downloads, bypassRegistry, { downloadId, filename, url });
+    if (!res.ok) console.error('[EdgeDL] Failed to resume native Edge download', res.error);
+    return res.ok ? { ok: true } : res;
 }
 
 const savePendingHandoff = (payload: msg.DownloadHandoffPayload) =>
     runHandoffMutation(async () => {
         const now = Date.now();
-        const pruned = Object.entries({ ...(await readPendingHandoffs()), [payload.id]: payload })
+        const combined = { ...(await readPendingHandoffs()), [payload.id]: payload };
+        const kept = Object.entries(combined)
             .filter(([, item]) => item && now - item.createdAt <= PENDING_HANDOFF_TTL_MS)
             .sort((a, b) => b[1].createdAt - a[1].createdAt)
             .slice(0, 10);
-        await storage.set(cfg.PENDING_HANDOFFS_KEY, Object.fromEntries(pruned));
+        const keptIds = new Set(kept.map(([id]) => id));
+        const evictedDownloadIds = Object.entries(combined)
+            .filter(([id, item]) => !keptIds.has(id) && typeof item?.downloadId === 'number')
+            .map(([, item]) => item.downloadId as number);
+        await storage.set(cfg.PENDING_HANDOFFS_KEY, Object.fromEntries(kept));
+        await Promise.all(evictedDownloadIds.map((id) => cancelPausedDownload(id)));
     });
 
 const getPendingHandoff = (id: string) =>
@@ -180,6 +228,7 @@ const getPendingHandoff = (id: string) =>
             const existing = await readPendingHandoffs();
             const record = existing[id];
             if (!record || Date.now() - record.createdAt > PENDING_HANDOFF_TTL_MS) {
+                if (typeof record?.downloadId === 'number') void cancelPausedDownload(record.downloadId);
                 return { error: 'Download handoff expired or not found', ok: false };
             }
             const alreadyPresented = Boolean(record.autoPresented);
@@ -188,6 +237,7 @@ const getPendingHandoff = (id: string) =>
             }
             const payload: StoredPendingHandoff = { ...record };
             delete payload.autoPresented;
+            delete payload.tabId;
             return { alreadyPresented, ok: true, payload };
         } catch (error: unknown) {
             console.error('[EdgeDL] Failed to read pending handoff', error);
@@ -195,33 +245,40 @@ const getPendingHandoff = (id: string) =>
         }
     });
 
-async function deliverToWebTab(message: unknown, preferredTabId: number, referer: string, openerTabId?: number) {
+async function deliverToWebTab(
+    message: unknown,
+    preferredTabId: number,
+    referer: string,
+    openerTabId?: number,
+): Promise<number | null> {
     const [preferredTab, activeTab] = await Promise.all([getTabSafe(preferredTabId), queryActiveTabSafe()]);
     const openerTab = await getTabSafe(openerTabId ?? preferredTab?.openerTabId ?? activeTab?.openerTabId);
     const tried = new Set<number>();
-    const tryTabs = async (tabs: Array<chrome.tabs.Tab | null>) => {
+    const tryTabs = async (tabs: Array<chrome.tabs.Tab | null>): Promise<number | null> => {
         for (const id of si.collectHandoffTabCandidateIds(tabs)) {
-            if (!tried.has(id) && (tried.add(id), await sendTabAck(id, message))) return true;
+            if (!tried.has(id) && (tried.add(id), await sendTabAck(id, message))) return id;
         }
-        return false;
+        return null;
     };
 
-    if (await tryTabs([preferredTab, openerTab, activeTab])) return true;
+    const initial = await tryTabs([preferredTab, openerTab, activeTab]);
+    if (initial !== null) return initial;
     // Handle target="_blank" / window.open downloads where a transient tab closes shortly after download starts.
     if (si.shouldRetrySettledActiveTab(activeTab, preferredTabId)) {
         await delay(80);
         const settled = await queryActiveTabSafe();
-        if (await tryTabs([settled, await getTabSafe(settled?.openerTabId)])) return true;
+        const retried = await tryTabs([settled, await getTabSafe(settled?.openerTabId)]);
+        if (retried !== null) return retried;
     }
 
     const refererHost = si.getHostnameFromUrl(referer);
-    if (!refererHost) return false;
+    if (!refererHost) return null;
     const allTabs = await chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]);
     const tabs = allTabs.filter((t) => t.id !== undefined && !tried.has(t.id));
     const match =
         tabs.find((t) => t.url === referer) ??
         tabs.find((t) => si.isHttpDownloadUrl(t.url) && si.getHostnameFromUrl(t.url) === refererHost);
-    return match?.id !== undefined && sendTabAck(match.id, message);
+    return match?.id !== undefined && (await sendTabAck(match.id, message)) ? match.id : null;
 }
 
 async function openStandaloneOrResume(payload: msg.DownloadHandoffPayload) {
@@ -230,11 +287,19 @@ async function openStandaloneOrResume(payload: msg.DownloadHandoffPayload) {
         const url = chrome.runtime.getURL(`src/popup.html?handoff=${encodeURIComponent(payload.id)}`);
         const active = await queryActiveTabSafe();
         const reuse = active?.id !== undefined && (si.isBlankOrNewTabUrl(active.url) || si.isErrorPageUrl(active.url));
-        if (reuse && active.id !== undefined && (await tryUpdateTab(active.id, { active: true, url }))) return;
-        await chrome.tabs.create({ active: true, url });
+        let tabId: number | undefined;
+        if (reuse && active.id !== undefined && (await tryUpdateTab(active.id, { active: true, url }))) {
+            tabId = active.id;
+        } else {
+            tabId = (await chrome.tabs.create({ active: true, url }))?.id;
+        }
+        if (tabId !== undefined) {
+            if (payload.downloadId !== undefined) pausedDownloads.bindTab(payload.downloadId, tabId);
+            await bindPendingHandoffTab(payload.id, tabId);
+        }
     } catch (error: unknown) {
         console.error('[EdgeDL] Standalone handoff failed, resuming native download', error);
-        await handleResumeNativeDownload(payload.url, payload.filename);
+        await handleResumeNativeDownload(payload.url, payload.filename, payload.downloadId, payload.id);
     }
 }
 
@@ -251,43 +316,28 @@ async function flashAria2Badge(label: string) {
     }, 4000);
 }
 
-async function launchIntentOnUnscriptableTab(payload: msg.DownloadHandoffPayload, pkg: string, fallback: boolean) {
+async function launchIntentOnUnscriptableTab(payload: msg.DownloadHandoffPayload, pkg: string) {
     const tabId = (await queryActiveTabSafe())?.id;
     const launched = tabId !== undefined && (await tryUpdateTab(tabId, { url: buildIntentUrl(payload.url, pkg) }));
-    if (!launched) {
-        await (fallback ? openStandaloneOrResume(payload) : handleResumeNativeDownload(payload.url, payload.filename));
-        return;
-    }
-    if (!fallback) return;
-    await delay(450);
-    const current = await getTabSafe(tabId);
-    if (!current || si.isErrorPageUrl(current.url)) await openStandaloneOrResume(payload);
-}
-
-async function cancelNativeDownload(id: number): Promise<boolean> {
-    const cancelOk = await chrome.downloads.cancel(id).then(
-        () => true,
-        () => false,
-    );
-    const items =
-        typeof chrome.downloads.search === 'function' ? await chrome.downloads.search({ id }).catch(() => []) : [];
-    if (!si.isNativeDownloadCanceled(cancelOk, items[0]?.state)) return false;
-    await chrome.downloads.erase({ id }).catch(() => {});
-    return true;
+    if (!launched) await handleResumeNativeDownload(payload.url, payload.filename, payload.downloadId, payload.id);
 }
 
 async function handleBrowserDownloadCreated(item: chrome.downloads.DownloadItem) {
+    void cleanupExpiredPausedDownloads();
     const config = await loadInterceptionConfig();
     if (!config.smartInterceptionEnabled) return;
 
-    const activeTab = await queryActiveTabSafe();
-    const requestMeta = requestTracker.lookup([item.finalUrl, item.url], { consume: true, tabId: activeTab?.id });
+    const { ambiguous: ambiguousRequest, metadata: requestMeta } = requestTracker.lookupMatch(
+        [item.finalUrl, item.url],
+        { consume: true },
+    );
     const urls = [item.finalUrl, requestMeta?.finalUrl, item.url];
     const sourceTab = await getTabSafe(requestMeta?.tabId);
-    const openerTabId = sourceTab?.openerTabId ?? activeTab?.openerTabId;
+    const openerTabId = sourceTab ? sourceTab.openerTabId : (await queryActiveTabSafe())?.openerTabId;
     const openerTab = await getTabSafe(openerTabId);
 
     const decision = si.evaluateBrowserDownload({
+        ambiguousRequest,
         blockedHosts: config.blockedHosts,
         bypassAllowed: bypassRegistry.consumeAllowedNativeDownload(urls),
         defaultDownloader: config.defaultDownloader,
@@ -302,13 +352,23 @@ async function handleBrowserDownloadCreated(item: chrome.downloads.DownloadItem)
     if (decision.action !== 'intercept') return;
 
     bypassRegistry.markIntercepted(item.id);
-    if (!(await cancelNativeDownload(item.id))) return;
-
     const { filename, fileSize, mime, referer, tabId, url } = decision.download;
     const target = config.defaultDownloader;
+    const targetFlags = {
+        defaultDownloader: target,
+        handoffMode: config.handoffMode,
+        isAria2: target === ARIA2_DOWNLOADER_VALUE,
+        isIntentDownloader: Boolean(target && SUPPORTED_PACKAGES.has(target)),
+        isPrivateHost: si.isPrivateOrLocalHost(si.getHostnameFromUrl(url)),
+    };
+    const hold = await si.holdNativeDownload(chrome.downloads, item.id, si.shouldPauseBeforeHandoff(targetFlags));
+    if (hold === 'failed') return;
+
+    const downloadId = hold === 'paused' ? item.id : undefined;
     const payload: msg.DownloadHandoffPayload = {
         createdAt: Date.now(),
         defaultDownloader: target,
+        ...(downloadId !== undefined ? { downloadId } : {}),
         filename,
         fileSize,
         handoffMode: config.handoffMode,
@@ -317,28 +377,27 @@ async function handleBrowserDownloadCreated(item: chrome.downloads.DownloadItem)
         referer,
         url,
     };
+    if (downloadId !== undefined) pausedDownloads.track(downloadId, payload.id);
 
     const handoffMsg = { payload, source: msg.EDGEDL_MESSAGE_SOURCE, type: 'download-handoff' };
-    if (await deliverToWebTab(handoffMsg, tabId, referer, openerTabId)) return;
+    const deliveredTabId = await deliverToWebTab(handoffMsg, tabId, referer, openerTabId);
+    if (deliveredTabId !== null) {
+        if (downloadId !== undefined) pausedDownloads.bindTab(downloadId, deliveredTabId);
+        return;
+    }
 
-    const plan = si.planInterceptedDownloadHandoff({
-        defaultDownloader: target,
-        handoffMode: config.handoffMode,
-        hasWebTab: false,
-        isAria2: target === ARIA2_DOWNLOADER_VALUE,
-        isIntentDownloader: Boolean(target && SUPPORTED_PACKAGES.has(target)),
-        isPrivateHost: si.isPrivateOrLocalHost(si.getHostnameFromUrl(url)),
-    });
+    const plan = si.planInterceptedDownloadHandoff({ ...targetFlags, hasWebTab: false });
     if (plan.strategy === 'aria2-background') {
         try {
             await addAria2Uri(await getAria2Config(), url, { referer: referer || undefined });
+            if (downloadId !== undefined) await cancelPausedDownload(downloadId, payload.id);
             await flashAria2Badge(getMessage('addedToAria2'));
         } catch (error: unknown) {
             console.error('[EdgeDL] Background aria2 handoff failed', error);
             await openStandaloneOrResume(payload);
         }
     } else if (plan.strategy === 'direct-tab-intent' && target) {
-        await launchIntentOnUnscriptableTab(payload, target, plan.fallbackToStandalone);
+        await launchIntentOnUnscriptableTab(payload, target);
     } else if (plan.strategy === 'standalone-handoff' || plan.strategy === 'standalone-picker') {
         await openStandaloneOrResume(payload);
     }
@@ -400,6 +459,7 @@ if (hasDownloadsApi()) {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (msg.isCloseHandoffTabMessage(message)) {
+        if (message.downloadId !== undefined) void cancelPausedDownload(message.downloadId, message.handoffId);
         if (sender.tab?.id !== undefined) void chrome.tabs.remove(sender.tab.id).catch(() => {});
         sendResponse({ ok: true });
         return false;
@@ -411,10 +471,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           : msg.isLaunchIntentDirectMessage(message)
             ? handleLaunchIntentDirect(message.url, message.packageName, sender.tab?.id)
             : msg.isResumeNativeDownloadMessage(message)
-              ? handleResumeNativeDownload(message.url, message.filename)
-              : msg.isGetPendingHandoffMessage(message)
-                ? getPendingHandoff(message.id)
-                : null;
+              ? handleResumeNativeDownload(message.url, message.filename, message.downloadId, message.handoffId)
+              : msg.isCancelNativeDownloadMessage(message)
+                ? cancelPausedDownload(message.downloadId, message.handoffId).then((ok) => ({ ok }))
+                : msg.isGetPendingHandoffMessage(message)
+                  ? getPendingHandoff(message.id)
+                  : null;
     if (!task) return false;
     void task.then(sendResponse);
     return true;
@@ -435,7 +497,19 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
     });
 });
 
+chrome.tabs.onRemoved?.addListener((tabId) => {
+    void cleanupTabPausedDownloads(tabId).catch(() => {});
+});
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    const standalonePrefix = chrome.runtime.getURL('src/popup.html?handoff=');
+    if (
+        changeInfo.url &&
+        (changeInfo.status === 'loading' || tab.status === 'loading') &&
+        !changeInfo.url.startsWith(standalonePrefix)
+    ) {
+        void cleanupTabPausedDownloads(tabId).catch(() => {});
+    }
     if (!changeInfo.url && changeInfo.status !== 'complete') return;
 
     void updateActionState(tabId, tab.url).catch((error: unknown) => {

@@ -1,6 +1,6 @@
 import { showDownloadPicker } from '@/pages/components/download-picker';
 import { showToast } from '@/pages/components/toast';
-import { presentDownloadHandoff } from '@/pages/components/download-handoff';
+import { cancelNativeDownload, presentDownloadHandoff } from '@/pages/components/download-handoff';
 import {
     DOWNLOAD_CLICK_TARGET_SELECTOR,
     DOWNLOAD_CONTROL_SELECTOR,
@@ -29,7 +29,12 @@ import * as msg from '@/pkg/browser/messages';
 import { EDGEDL_MESSAGE_SOURCE, isDownloadRequestMessage } from '@/pkg/browser/messages';
 import { ARIA2_DOWNLOADER_VALUE } from '@/pkg/core/aria2';
 import { findLauncherKey, openDownloader } from '@/pkg/core/launcher';
-import { getHostnameFromUrl, isPrivateOrLocalHost, planContentHandoffExecution } from '@/pkg/core/smart-intercept';
+import {
+    HandoffPromptQueue,
+    getHostnameFromUrl,
+    isPrivateOrLocalHost,
+    planContentHandoffExecution,
+} from '@/pkg/core/smart-intercept';
 import { DEFAULT_DOWNLOADER_KEY, HANDOFF_MODE_KEY, SMART_INTERCEPTION_KEY } from '@/pkg/services/config';
 
 const POPUP_COMMAND_SOURCE = 'edgedl-popup-command';
@@ -113,17 +118,43 @@ function allowPageNavigation(url: string) {
     });
 }
 
-function presentPageHandoff(payload: msg.DownloadHandoffPayload, forcePicker = false) {
-    presentDownloadHandoff(
-        { ...payload, referer: payload.referer || location.href },
-        {
-            forcePicker,
-            onFallbackEdge: async () => {
-                await allowPageNavigation(payload.url);
-                location.href = payload.url;
-            },
+function presentPageHandoff(payload: msg.DownloadHandoffPayload, forcePicker = false, onComplete?: () => void) {
+    if (!payload.referer) payload.referer = location.href;
+    presentDownloadHandoff(payload, {
+        forcePicker,
+        onComplete,
+        onFallbackEdge: async () => {
+            await allowPageNavigation(payload.url);
+            location.href = payload.url;
         },
-    );
+    });
+}
+
+type QueuedHandoff = {
+    downloadId?: number;
+    forcePicker: boolean;
+    id: string;
+    payload: msg.DownloadHandoffPayload;
+};
+
+function releasePayloadDownload(payload: msg.DownloadHandoffPayload) {
+    const id = payload.downloadId;
+    payload.downloadId = undefined;
+    if (id !== undefined) void cancelNativeDownload(id, payload.id);
+}
+
+const promptQueue = new HandoffPromptQueue<QueuedHandoff>({
+    maxPending: 10,
+    onEvict: (item) => releasePayloadDownload(item.payload),
+    onPresent: (item, done) => {
+        const show = () => presentPageHandoff(item.payload, item.forcePicker, done);
+        if (!document.getElementById('edgedl-picker')) return show();
+        window.addEventListener('edgedl:picker-closed', show, { once: true });
+    },
+});
+
+function enqueuePageHandoff(payload: msg.DownloadHandoffPayload, forcePicker = false) {
+    promptQueue.enqueue({ downloadId: payload.downloadId, forcePicker, id: payload.id, payload });
 }
 
 function attemptDirectIntentLaunch(
@@ -144,12 +175,14 @@ function attemptDirectIntentLaunch(
     const onFocusLoss = () => {
         appTookFocus = true;
         cleanup();
+        releasePayloadDownload(payload);
     };
     const onVisibilityChange = () => document.visibilityState === 'hidden' && onFocusLoss();
     const onWindowBlur = () => !document.hasFocus() && onFocusLoss();
     const triggerFallback = () => {
         cleanup();
-        if (fallbackToCard && !appTookFocus && document.visibilityState === 'visible') presentPageHandoff(payload);
+        if (fallbackToCard && !appTookFocus && document.visibilityState === 'visible') enqueuePageHandoff(payload);
+        else if (!appTookFocus) releasePayloadDownload(payload);
     };
 
     if (fallbackToCard) {
@@ -192,11 +225,13 @@ function handleDownloadHandoff(payload: msg.DownloadHandoffPayload) {
 
     if (plan.action === 'submit-aria2') {
         void openDownload(payload.url, ARIA2_DOWNLOADER_VALUE, payload.referer || location.href).then((res) => {
-            if (res === 'failed') presentPageHandoff(payload);
+            if (res === 'failed') enqueuePageHandoff(payload);
+            else releasePayloadDownload(payload);
         });
         return;
     }
-    if (plan.action !== 'launch-direct') return presentPageHandoff(payload, plan.action === 'show-picker');
+    if (plan.action !== 'launch-direct') return enqueuePageHandoff(payload, plan.action === 'show-picker');
+    if (plan.fallbackToCard && promptQueue.isBusy()) return enqueuePageHandoff(payload);
     if (defaultDownloader && launcherKey) {
         attemptDirectIntentLaunch(payload, defaultDownloader, launcherKey, plan.method, plan.fallbackToCard);
     }
@@ -372,6 +407,12 @@ function attachStorageChangeListener() {
     });
 }
 
+function attachPageUnloadCleanup() {
+    window.addEventListener('pagehide', () => {
+        for (const item of promptQueue.drain()) releasePayloadDownload(item.payload);
+    });
+}
+
 async function init() {
     await initializeInterceptState();
     postPageBridgeState();
@@ -379,6 +420,7 @@ async function init() {
     attachPageBridgeMessageListener();
     attachRuntimeMessageListener();
     attachStorageChangeListener();
+    attachPageUnloadCleanup();
 }
 
 void init().catch((error: unknown) => {

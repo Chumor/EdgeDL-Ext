@@ -45,6 +45,7 @@ export interface DownloadPickerOptions {
     downloadUrl?: string;
     filename?: string;
     fileSize?: number;
+    onClosed?: () => void;
 }
 
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
@@ -192,6 +193,7 @@ export async function showDownloadPicker(
 ) {
     if (document.getElementById('edgedl-picker')) {
         callback({ type: 'cancel' });
+        pickerOptions.onClosed?.();
         return;
     }
 
@@ -677,6 +679,7 @@ export async function showDownloadPicker(
             window.removeEventListener('resize', layoutPicker);
         }
         picker.remove();
+        pickerOptions.onClosed?.();
         window.dispatchEvent(new CustomEvent('edgedl:picker-closed'));
     }
 

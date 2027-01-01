@@ -6,6 +6,7 @@ import { sendRuntimeMessage } from '@/pkg/browser/api';
 import { applyLocaleDirection, getMessage } from '@/pkg/browser/i18n';
 import {
     EDGEDL_MESSAGE_SOURCE,
+    type CancelNativeDownloadResponse,
     type DownloadHandoffPayload,
     type ResumeNativeDownloadResponse,
 } from '@/pkg/browser/messages';
@@ -57,15 +58,31 @@ const getDownloaderInfo = (pkg: string) =>
 
 export const dismissDownloadHandoff = () => document.getElementById(HANDOFF_ELEMENT_ID)?.remove();
 
-export async function resumeNativeDownload(url: string, filename?: string, onFallback?: () => Promise<void>) {
+export async function cancelNativeDownload(downloadId?: number, handoffId?: string) {
+    if (downloadId === undefined) return;
+    await sendRuntimeMessage<CancelNativeDownloadResponse>({
+        downloadId,
+        handoffId,
+        source: EDGEDL_MESSAGE_SOURCE,
+        type: 'cancel-native-download',
+    }).catch(() => null);
+}
+
+export async function resumeNativeDownload(
+    url: string,
+    filename?: string,
+    options: { downloadId?: number; handoffId?: string; onFallback?: () => Promise<void> } = {},
+) {
     const res = await sendRuntimeMessage<ResumeNativeDownloadResponse>({
+        ...(options.downloadId !== undefined ? { downloadId: options.downloadId } : {}),
         filename,
+        handoffId: options.handoffId,
         source: EDGEDL_MESSAGE_SOURCE,
         type: 'resume-native-download',
         url,
     }).catch(() => null);
     if (res?.ok) return showToast(getMessage('downloadingInEdge'), { duration: 1800, type: 'info' });
-    if (onFallback) return onFallback();
+    if (options.onFallback) return options.onFallback();
     showToast(getMessage('resumeEdgeDownloadFailed'), { duration: 3000, type: 'error' });
 }
 
@@ -167,29 +184,72 @@ export function showDownloadHandoff(
 
 export function presentDownloadHandoff(
     payload: DownloadHandoffPayload,
-    options: { forcePicker?: boolean; onFallbackEdge?: () => Promise<void> } = {},
+    options: { forcePicker?: boolean; onComplete?: () => void; onFallbackEdge?: () => Promise<void> } = {},
 ) {
     const referer = payload.referer || undefined;
-    const useEdge = () => void resumeNativeDownload(payload.url, payload.filename, options.onFallbackEdge);
-    const launch = (target: string) =>
-        void openDownload(payload.url, target, referer).then((res) => {
-            if (res === 'failed') presentDownloadHandoff(payload, options);
+    let completed = false;
+    const finishItem = () => {
+        if (completed) return;
+        completed = true;
+        options.onComplete?.();
+    };
+    const takeDownloadId = () => {
+        const id = payload.downloadId;
+        payload.downloadId = undefined;
+        return id;
+    };
+    const cancelPaused = () => void cancelNativeDownload(takeDownloadId(), payload.id);
+    const useEdge = () =>
+        void resumeNativeDownload(payload.url, payload.filename, {
+            downloadId: takeDownloadId(),
+            handoffId: payload.id,
+            onFallback: options.onFallbackEdge,
         });
+    const launch = async (target: string) => {
+        const res = await openDownload(payload.url, target, referer);
+        if (res === 'failed') return false;
+        cancelPaused();
+        return true;
+    };
     const meta = { downloadUrl: payload.url, filename: payload.filename, fileSize: payload.fileSize };
     const openPicker = () => {
         dismissDownloadHandoff();
-        void showDownloadPicker((selected) => {
-            if (selected.type === 'edge') return useEdge();
-            if (selected.type === 'external') launch(selected.packageName);
-        }, meta);
+        let resolveClosed: (() => void) | undefined;
+        const closed = new Promise<void>((resolve) => {
+            resolveClosed = resolve;
+        });
+        let action: Promise<boolean> = Promise.resolve(true);
+        void showDownloadPicker(
+            (selected) => {
+                if (selected.type === 'edge') useEdge();
+                else if (selected.type === 'external') action = launch(selected.packageName);
+                else cancelPaused();
+            },
+            { ...meta, onClosed: () => resolveClosed?.() },
+        ).then(async () => {
+            await closed;
+            if (await action) finishItem();
+            else presentDownloadHandoff(payload, { ...options, forcePicker: false });
+        });
     };
 
     const pkg = payload.defaultDownloader;
     if (options.forcePicker || !pkg || !getDownloaderInfo(pkg)) return openPicker();
     showDownloadHandoff({ ...meta, packageName: pkg }, (action) => {
-        if (action === 'open-default') launch(pkg);
-        else if (action === 'choose-other') openPicker();
-        else if (action === 'edge') useEdge();
-        else if (action === 'cancel') showToast(getMessage('dismissDownloadCard'), { duration: 1500, type: 'info' });
+        if (action === 'open-default') {
+            void launch(pkg).then((ok) => {
+                if (ok) finishItem();
+                else presentDownloadHandoff(payload, { ...options, forcePicker: false });
+            });
+        } else if (action === 'choose-other') {
+            openPicker();
+        } else if (action === 'edge') {
+            useEdge();
+            finishItem();
+        } else if (action === 'cancel') {
+            cancelPaused();
+            showToast(getMessage('dismissDownloadCard'), { duration: 1500, type: 'info' });
+            finishItem();
+        }
     });
 }

@@ -704,8 +704,16 @@ async function initHandoffMode(handoffId: string) {
     qs<HTMLElement>('#handoff-view').hidden = false;
     qs<HTMLImageElement>('#brand-icon').src = downloaderIcons.EDGE;
     qs<HTMLElement>('#version').textContent = `v${getEdgeDLVersion()}`;
-    const closeMsg = { source: EDGEDL_MESSAGE_SOURCE, type: 'close-handoff-tab' };
+    let activePayload: { downloadId?: number } | null = null;
     qs<HTMLButtonElement>('#handoff-close').addEventListener('click', () => {
+        const downloadId = activePayload?.downloadId;
+        if (activePayload) activePayload.downloadId = undefined;
+        const closeMsg = {
+            ...(downloadId !== undefined ? { downloadId } : {}),
+            handoffId,
+            source: EDGEDL_MESSAGE_SOURCE,
+            type: 'close-handoff-tab',
+        };
         void sendRuntimeMessage(closeMsg).finally(() => window.close());
     });
 
@@ -722,6 +730,7 @@ async function initHandoffMode(handoffId: string) {
     }
 
     const { payload } = res;
+    activePayload = payload;
     const host = getHostname(payload.url);
     const name = payload.filename || host || payload.url;
     Object.assign(qs<HTMLElement>('#handoff-filename'), { textContent: name, title: name });

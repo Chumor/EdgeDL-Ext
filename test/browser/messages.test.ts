@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
     EDGEDL_MESSAGE_SOURCE,
     isAria2RuntimeMessage,
+    isCancelNativeDownloadMessage,
     isCloseHandoffTabMessage,
     isDownloadHandoffMessage,
     isDownloadRequestMessage,
@@ -73,6 +74,7 @@ test('validates smart interception and handoff runtime messages', () => {
     const payload = {
         createdAt: 1700000000000,
         defaultDownloader: 'idm.internet.download.manager',
+        downloadId: 7,
         filename: 'app.apk',
         fileSize: 1024,
         handoffMode: 'auto',
@@ -88,9 +90,12 @@ test('validates smart interception and handoff runtime messages', () => {
         [isDownloadHandoffMessage, msg('download-handoff', { payload }), true],
         [
             isDownloadHandoffMessage,
-            msg('download-handoff', { payload: { ...payload, defaultDownloader: null, handoffMode: 'always' } }),
+            msg('download-handoff', {
+                payload: { ...payload, defaultDownloader: null, downloadId: undefined, handoffMode: 'always' },
+            }),
             true,
         ],
+        [isDownloadHandoffMessage, msg('download-handoff', { payload: { ...payload, downloadId: -1 } }), false],
         [isDownloadHandoffMessage, msg('download-handoff', { payload: { ...payload, handoffMode: 'invalid' } }), false],
         [isDownloadHandoffMessage, msg('download-handoff', { payload: { ...payload, url: '' } }), false],
         [
@@ -99,11 +104,19 @@ test('validates smart interception and handoff runtime messages', () => {
             true,
         ],
         [isLaunchIntentDirectMessage, msg('launch-intent-direct', { packageName: '', url }), false],
-        [isResumeNativeDownloadMessage, msg('resume-native-download', { filename: 'file.zip', url }), true],
+        [
+            isResumeNativeDownloadMessage,
+            msg('resume-native-download', { downloadId: 7, filename: 'file.zip', handoffId: 'h1', url }),
+            true,
+        ],
+        [isResumeNativeDownloadMessage, msg('resume-native-download', { downloadId: '7', url }), false],
         [isResumeNativeDownloadMessage, msg('resume-native-download', { url: '' }), false],
+        [isCancelNativeDownloadMessage, msg('cancel-native-download', { downloadId: 7, handoffId: 'h1' }), true],
+        [isCancelNativeDownloadMessage, msg('cancel-native-download', { downloadId: -2 }), false],
         [isGetPendingHandoffMessage, msg('get-pending-handoff', { id: 'handoff-1' }), true],
         [isGetPendingHandoffMessage, msg('get-pending-handoff', { id: '' }), false],
-        [isCloseHandoffTabMessage, msg('close-handoff-tab'), true],
+        [isCloseHandoffTabMessage, msg('close-handoff-tab', { downloadId: 7, handoffId: 'h1' }), true],
+        [isCloseHandoffTabMessage, msg('close-handoff-tab', { downloadId: 1.5 }), false],
     ];
     for (const [guard, input, expected] of cases) assert.equal(guard(input), expected);
 });

@@ -62,6 +62,7 @@ type EdgeDlMessage<T extends string, P extends object = object> = {
 export interface DownloadHandoffPayload {
     createdAt: number;
     defaultDownloader: string | null;
+    downloadId?: number;
     filename: string;
     fileSize: number;
     handoffMode: HandoffMode;
@@ -83,15 +84,26 @@ export type InterceptionCapabilitiesMessage = EdgeDlMessage<'get-interception-ca
 export type DownloadHandoffMessage = EdgeDlMessage<'download-handoff', { payload: DownloadHandoffPayload }>;
 export type LaunchIntentDirectMessage = EdgeDlMessage<'launch-intent-direct', { packageName: string; url: string }>;
 export type LaunchIntentDirectResponse = { ok: true } | { error: string; ok: false };
-export type ResumeNativeDownloadMessage = EdgeDlMessage<'resume-native-download', { filename?: string; url: string }>;
+export type ResumeNativeDownloadMessage = EdgeDlMessage<
+    'resume-native-download',
+    { downloadId?: number; filename?: string; handoffId?: string; url: string }
+>;
 export type ResumeNativeDownloadResponse = { ok: true } | { error: string; ok: false };
+export type CancelNativeDownloadMessage = EdgeDlMessage<
+    'cancel-native-download',
+    { downloadId: number; handoffId?: string }
+>;
+export type CancelNativeDownloadResponse = { ok: boolean };
 export type GetPendingHandoffMessage = EdgeDlMessage<'get-pending-handoff', { id: string }>;
 export type GetPendingHandoffResponse =
     { alreadyPresented?: boolean; ok: true; payload: DownloadHandoffPayload } | { error?: string; ok: false };
-export type CloseHandoffTabMessage = EdgeDlMessage<'close-handoff-tab'>;
+export type CloseHandoffTabMessage = EdgeDlMessage<'close-handoff-tab', { downloadId?: number; handoffId?: string }>;
 
 const isRecord = (v: unknown): v is Record<PropertyKey, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const isNonEmpty = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
+const isDownloadId = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+const isOptionalDownloadId = (v: unknown): v is number | undefined => v === undefined || isDownloadId(v);
+const isOptionalString = (v: unknown): v is string | undefined => v === undefined || typeof v === 'string';
 const hasHeader = (v: unknown, type: string): v is Record<PropertyKey, unknown> =>
     isRecord(v) && v.source === EDGEDL_MESSAGE_SOURCE && v.type === type;
 
@@ -101,6 +113,7 @@ export const isDownloadHandoffPayload = (v: unknown): v is DownloadHandoffPayloa
     isRecord(v) &&
     isNonEmpty(v.id) &&
     isNonEmpty(v.url) &&
+    isOptionalDownloadId(v.downloadId) &&
     typeof v.filename === 'string' &&
     typeof v.fileSize === 'number' &&
     Number.isFinite(v.fileSize) &&
@@ -120,7 +133,12 @@ export const isLaunchIntentDirectMessage = (v: unknown): v is LaunchIntentDirect
 export const isResumeNativeDownloadMessage = (v: unknown): v is ResumeNativeDownloadMessage =>
     hasHeader(v, 'resume-native-download') &&
     isNonEmpty(v.url) &&
-    (v.filename === undefined || typeof v.filename === 'string');
+    isOptionalDownloadId(v.downloadId) &&
+    isOptionalString(v.filename) &&
+    isOptionalString(v.handoffId);
+export const isCancelNativeDownloadMessage = (v: unknown): v is CancelNativeDownloadMessage =>
+    hasHeader(v, 'cancel-native-download') && isDownloadId(v.downloadId) && isOptionalString(v.handoffId);
 export const isGetPendingHandoffMessage = (v: unknown): v is GetPendingHandoffMessage =>
     hasHeader(v, 'get-pending-handoff') && isNonEmpty(v.id);
-export const isCloseHandoffTabMessage = (v: unknown): v is CloseHandoffTabMessage => hasHeader(v, 'close-handoff-tab');
+export const isCloseHandoffTabMessage = (v: unknown): v is CloseHandoffTabMessage =>
+    hasHeader(v, 'close-handoff-tab') && isOptionalDownloadId(v.downloadId) && isOptionalString(v.handoffId);

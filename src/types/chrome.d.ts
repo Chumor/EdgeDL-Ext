@@ -61,6 +61,7 @@ declare namespace chrome {
             active?: boolean;
             id?: number;
             openerTabId?: number;
+            status?: string;
             title?: string;
             url?: string;
         }
@@ -88,6 +89,10 @@ declare namespace chrome {
             addListener(callback: (activeInfo: TabActiveInfo) => void): void;
         };
 
+        const onRemoved: {
+            addListener(callback: (tabId: number) => void): void;
+        };
+
         const onUpdated: {
             addListener(callback: (tabId: number, changeInfo: TabChangeInfo, tab: Tab) => void): void;
         };
@@ -96,11 +101,13 @@ declare namespace chrome {
     namespace downloads {
         interface DownloadItem {
             byExtensionId?: string;
+            canResume?: boolean;
             fileSize?: number;
             filename?: string;
             finalUrl?: string;
             id: number;
             mime?: string;
+            paused?: boolean;
             referrer?: string;
             startTime?: string;
             state?: 'complete' | 'in_progress' | 'interrupted';
@@ -111,6 +118,8 @@ declare namespace chrome {
         function cancel(downloadId: number): Promise<void>;
         function download(options: { filename?: string; url: string }): Promise<number>;
         function erase(query: { id?: number }): Promise<number[]>;
+        function pause(downloadId: number): Promise<void>;
+        function resume(downloadId: number): Promise<void>;
         function search(query: { id?: number }): Promise<DownloadItem[]>;
         const onCreated: { addListener(callback: (downloadItem: DownloadItem) => void): void };
     }

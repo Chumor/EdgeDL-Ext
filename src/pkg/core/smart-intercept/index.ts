@@ -4,14 +4,17 @@
  * redirect metadata tracker, and native-download bypass registry.
  */
 import { DEFAULT_HANDOFF_MODE, EDGE_DOWNLOADER_VALUE, type HandoffMode } from '../../services/config/index.ts';
+import { getErrorMessage } from '../../utils/error.ts';
 
 export type BrowserDownloadItemLike = {
     byExtensionId?: string;
+    canResume?: boolean;
     fileSize?: number;
     filename?: string;
     finalUrl?: string;
     id: number;
     mime?: string;
+    paused?: boolean;
     referrer?: string;
     startTime?: string;
     state?: string;
@@ -202,6 +205,17 @@ export function formatFileSize(bytes: number | undefined | null): string {
 export const isNativeDownloadCanceled = (cancelSucceeded: boolean, postCancelState?: string): boolean =>
     postCancelState === 'interrupted' ? true : postCancelState ? false : cancelSucceeded;
 
+export function isNativeDownloadPaused(
+    pauseSucceeded: boolean,
+    item?: Pick<BrowserDownloadItemLike, 'canResume' | 'paused' | 'state'>,
+): boolean {
+    if (!pauseSucceeded) return false;
+    if (!item) return true;
+    return (!item.state || item.state === 'in_progress') && item.paused === true && item.canResume !== false;
+}
+
+export type RequestLookupResult = { ambiguous: boolean; metadata: TrackedRequestMetadata | null };
+
 export class RequestMetadataTracker {
     private readonly maxEntries: number;
     private readonly ttlMs: number;
@@ -260,30 +274,52 @@ export class RequestMetadataTracker {
         });
     }
 
-    lookup(
+    lookupMatch(
         urls: Array<string | undefined | null>,
-        options: number | { consume?: boolean; now?: number; requestId?: string; tabId?: number } = Date.now(),
-    ): TrackedRequestMetadata | null {
+        options: number | { consume?: boolean; now?: number; requestId?: string } = Date.now(),
+    ): RequestLookupResult {
         const opts = typeof options === 'number' ? { now: options } : options;
         this.prune(opts.now ?? Date.now());
 
-        let best = opts.requestId ? (this.byRequest.get(opts.requestId) ?? null) : null;
-        if (!best) {
-            const targets = new Set(urls.map(normalizeHttpUrl).filter(Boolean));
-            let bestScore = -1;
-            for (const entry of this.byRequest.values()) {
-                const matchFinal = targets.has(entry.finalUrl);
-                if (!matchFinal && !targets.has(entry.initialUrl)) continue;
-                const tabMatch = typeof opts.tabId === 'number' && opts.tabId >= 0 && entry.tabId === opts.tabId;
-                const score = (tabMatch ? 2 : 0) + (matchFinal ? 1 : 0);
-                if (score >= bestScore) {
-                    bestScore = score;
-                    best = entry;
-                }
+        if (opts.requestId) {
+            const exact = this.byRequest.get(opts.requestId) ?? null;
+            if (exact && opts.consume) this.byRequest.delete(exact.requestId);
+            return { ambiguous: false, metadata: exact };
+        }
+
+        const targets = new Set(urls.map(normalizeHttpUrl).filter(Boolean));
+        if (targets.size === 0) return { ambiguous: false, metadata: null };
+
+        let matches: TrackedRequestMetadata[] = [];
+        for (const entry of this.byRequest.values()) {
+            if (targets.has(entry.finalUrl) || targets.has(entry.initialUrl)) matches.push(entry);
+        }
+        if (matches.length === 0) return { ambiguous: false, metadata: null };
+
+        const normFinal = normalizeHttpUrl(urls[0]);
+        if (matches.length > 1 && normFinal) {
+            const exactFinal = matches.filter((entry) => entry.finalUrl === normFinal);
+            if (exactFinal.length > 0) matches = exactFinal;
+        }
+
+        if (matches.length > 1) {
+            const tabIds = new Set(matches.map((entry) => entry.tabId));
+            const methods = new Set(matches.map((entry) => entry.method.toUpperCase()));
+            if (tabIds.size > 1 || methods.size > 1 || tabIds.has(-1)) {
+                return { ambiguous: true, metadata: null };
             }
         }
-        if (best && opts.consume) this.byRequest.delete(best.requestId);
-        return best;
+
+        const best = matches[matches.length - 1];
+        if (opts.consume) this.byRequest.delete(best.requestId);
+        return { ambiguous: false, metadata: best };
+    }
+
+    lookup(
+        urls: Array<string | undefined | null>,
+        options: number | { consume?: boolean; now?: number; requestId?: string } = Date.now(),
+    ): TrackedRequestMetadata | null {
+        return this.lookupMatch(urls, options).metadata;
     }
 
     private saveEntry(
@@ -359,6 +395,7 @@ export class DownloadBypassRegistry {
 }
 
 export function evaluateBrowserDownload(input: {
+    ambiguousRequest?: boolean;
     blockedHosts: string[];
     bypassAllowed?: boolean;
     defaultDownloader: string | null;
@@ -383,6 +420,7 @@ export function evaluateBrowserDownload(input: {
     if (input.ownExtensionId && item.byExtensionId === input.ownExtensionId) return ignore('own-extension');
     if (input.bypassAllowed) return ignore('bypassed');
     if (input.recentlyIntercepted) return ignore('duplicate');
+    if (input.ambiguousRequest) return ignore('ambiguous-request');
 
     const url = [item.finalUrl, meta?.finalUrl, item.url].find(isHttpDownloadUrl)?.trim() ?? '';
     if (!url) return ignore('non-http');
@@ -439,6 +477,17 @@ export const shouldRetrySettledActiveTab = (
     preferredTabId: number,
 ) => !activeTab || isBlankOrNewTabUrl(activeTab.url) || (preferredTabId >= 0 && activeTab.id === preferredTabId);
 
+export function shouldPauseBeforeHandoff(input: {
+    defaultDownloader: string | null;
+    handoffMode: HandoffMode;
+    isAria2: boolean;
+    isIntentDownloader: boolean;
+    isPrivateHost?: boolean;
+}): boolean {
+    if (!input.isAria2 && (!input.defaultDownloader || !input.isIntentDownloader)) return true;
+    return input.handoffMode !== 'never' || Boolean(input.isAria2 && input.isPrivateHost);
+}
+
 export function planInterceptedDownloadHandoff(input: {
     defaultDownloader: string | null;
     handoffMode: HandoffMode;
@@ -454,10 +503,17 @@ export function planInterceptedDownloadHandoff(input: {
         };
     }
     if (input.hasWebTab) return { handoffMode: input.handoffMode, strategy: 'web-tab-handoff' as const };
-    if (input.handoffMode === 'always' || (input.isAria2 && input.isPrivateHost))
-        return { strategy: 'standalone-handoff' as const };
-    if (input.isAria2) return { strategy: 'aria2-background' as const };
-    return { fallbackToStandalone: input.handoffMode === 'auto', strategy: 'direct-tab-intent' as const };
+    if (input.isAria2) {
+        return {
+            strategy: (input.handoffMode === 'always' || input.isPrivateHost
+                ? 'standalone-handoff'
+                : 'aria2-background') as 'aria2-background' | 'standalone-handoff',
+        };
+    }
+    return {
+        strategy: (input.handoffMode === 'never' ? 'direct-tab-intent' : 'standalone-handoff') as
+            'direct-tab-intent' | 'standalone-handoff',
+    };
 }
 
 export function planContentHandoffExecution(input: {
@@ -478,4 +534,187 @@ export function planContentHandoffExecution(input: {
     }
     const method = (input.hasActiveUserActivation ? 'location' : 'tabs-update') as 'location' | 'tabs-update';
     return { action: 'launch-direct' as const, fallbackToCard: input.handoffMode === 'auto', method };
+}
+
+export type NativeDownloadsApi = {
+    cancel: (id: number) => Promise<void>;
+    download?: (options: { filename?: string; url: string }) => Promise<number>;
+    erase?: (query: { id?: number }) => Promise<number[]>;
+    pause?: (id: number) => Promise<void>;
+    resume?: (id: number) => Promise<void>;
+    search?: (query: { id?: number }) => Promise<BrowserDownloadItemLike[]>;
+};
+
+export async function cancelNativeDownloadWithApi(api: NativeDownloadsApi, id: number): Promise<boolean> {
+    const cancelOk = await api.cancel(id).then(
+        () => true,
+        () => false,
+    );
+    const items = typeof api.search === 'function' ? await api.search({ id }).catch(() => []) : [];
+    if (!isNativeDownloadCanceled(cancelOk, items[0]?.state)) return false;
+    await api.erase?.({ id }).catch(() => {});
+    return true;
+}
+
+export async function holdNativeDownload(
+    api: NativeDownloadsApi,
+    id: number,
+    preferPause: boolean,
+): Promise<'canceled' | 'failed' | 'paused'> {
+    if (preferPause && typeof api.pause === 'function' && typeof api.resume === 'function') {
+        const pauseOk = await api.pause(id).then(
+            () => true,
+            () => false,
+        );
+        const item = typeof api.search === 'function' ? (await api.search({ id }).catch(() => []))[0] : undefined;
+        if (item?.state === 'complete') return 'failed';
+        if (isNativeDownloadPaused(pauseOk, item)) return 'paused';
+    }
+    return (await cancelNativeDownloadWithApi(api, id)) ? 'canceled' : 'failed';
+}
+
+// Chromium forbids custom Referer headers in downloads.download(); resuming a paused download
+// preserves the original request (and single-use tokens) when supported.
+export async function resumeOrRestartNativeDownload(
+    api: NativeDownloadsApi,
+    bypass: DownloadBypassRegistry,
+    input: { downloadId?: number; filename?: string; url: string },
+): Promise<{ ok: true; resumed: boolean } | { error: string; ok: false }> {
+    if (!isHttpDownloadUrl(input.url)) return { error: 'Invalid download URL', ok: false };
+    if (typeof input.downloadId === 'number' && typeof api.resume === 'function') {
+        const pre =
+            typeof api.search === 'function'
+                ? (await api.search({ id: input.downloadId }).catch(() => []))[0]
+                : undefined;
+        if (pre?.state === 'complete') return { ok: true, resumed: true };
+        if (!pre || isNativeDownloadPaused(true, pre)) {
+            const resumed = await api.resume(input.downloadId).then(
+                () => true,
+                () => false,
+            );
+            if (resumed) {
+                const post =
+                    typeof api.search === 'function'
+                        ? (await api.search({ id: input.downloadId }).catch(() => []))[0]
+                        : undefined;
+                if (!post || post.state === 'complete' || (post.state === 'in_progress' && post.paused !== true)) {
+                    return { ok: true, resumed: true };
+                }
+            }
+        }
+        await cancelNativeDownloadWithApi(api, input.downloadId);
+    }
+    if (typeof api.download !== 'function') return { error: 'Downloads API is unavailable', ok: false };
+    const safeName = sanitizeDownloadFilename(input.filename);
+    let lastError: unknown;
+    for (const opts of safeName ? [{ filename: safeName, url: input.url }, { url: input.url }] : [{ url: input.url }]) {
+        bypass.allowNativeDownload(input.url);
+        try {
+            await api.download(opts);
+            return { ok: true, resumed: false };
+        } catch (error: unknown) {
+            lastError = error;
+        }
+    }
+    return { error: getErrorMessage(lastError), ok: false };
+}
+
+export class PausedDownloadTracker {
+    private readonly entries = new Map<number, { createdAt: number; handoffId: string; tabId?: number }>();
+
+    track(downloadId: number, handoffId: string, tabId?: number, now = Date.now()) {
+        this.entries.set(downloadId, { createdAt: now, handoffId, tabId });
+    }
+
+    bindTab(downloadId: number, tabId: number) {
+        const entry = this.entries.get(downloadId);
+        if (entry) entry.tabId = tabId;
+    }
+
+    release(downloadId: number) {
+        return this.entries.delete(downloadId);
+    }
+
+    releaseByTab(tabId: number) {
+        const ids: number[] = [];
+        for (const [id, entry] of this.entries) {
+            if (entry.tabId === tabId) {
+                ids.push(id);
+                this.entries.delete(id);
+            }
+        }
+        return ids;
+    }
+
+    releaseExpired(ttlMs: number, now = Date.now()) {
+        const ids: number[] = [];
+        for (const [id, entry] of this.entries) {
+            if (now - entry.createdAt > ttlMs) {
+                ids.push(id);
+                this.entries.delete(id);
+            }
+        }
+        return ids;
+    }
+}
+
+export class HandoffPromptQueue<T extends { downloadId?: number; id: string }> {
+    private active: T | null = null;
+    private readonly pending: T[] = [];
+    private readonly maxPending: number;
+    private readonly onEvict?: (item: T) => void;
+    private readonly onPresent: (item: T, done: () => void) => void;
+
+    constructor(options: {
+        maxPending?: number;
+        onEvict?: (item: T) => void;
+        onPresent: (item: T, done: () => void) => void;
+    }) {
+        this.maxPending = options.maxPending ?? 10;
+        this.onEvict = options.onEvict;
+        this.onPresent = options.onPresent;
+    }
+
+    isBusy() {
+        return this.active !== null;
+    }
+
+    size() {
+        return (this.active ? 1 : 0) + this.pending.length;
+    }
+
+    enqueue(item: T): boolean {
+        const same = (other: T) =>
+            other.id === item.id || (item.downloadId !== undefined && other.downloadId === item.downloadId);
+        if ((this.active && same(this.active)) || this.pending.some(same)) return false;
+        if (!this.active) {
+            this.presentNext(item);
+            return true;
+        }
+        if (this.pending.length >= this.maxPending) {
+            const evicted = this.pending.shift();
+            if (evicted) this.onEvict?.(evicted);
+        }
+        this.pending.push(item);
+        return true;
+    }
+
+    drain(): T[] {
+        const items = [...(this.active ? [this.active] : []), ...this.pending];
+        this.active = null;
+        this.pending.length = 0;
+        return items;
+    }
+
+    private presentNext(item: T) {
+        this.active = item;
+        let finished = false;
+        this.onPresent(item, () => {
+            if (finished || this.active !== item) return;
+            finished = true;
+            this.active = null;
+            const next = this.pending.shift();
+            if (next) this.presentNext(next);
+        });
+    }
 }
