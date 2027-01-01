@@ -5,6 +5,12 @@
 import { DOWNLOADERS } from '@/pkg/services/config';
 import { buildIntentUrl } from '@/pkg/core/intent';
 
+export function findLauncherKey(packageName: string): keyof typeof DOWNLOADERS | undefined {
+    return (Object.keys(DOWNLOADERS) as Array<keyof typeof DOWNLOADERS>).find(
+        (key) => DOWNLOADERS[key] === packageName,
+    );
+}
+
 export function openDownloader(url: string, type: string) {
     if (!url || typeof url !== 'string') {
         throw new Error('Invalid URL');

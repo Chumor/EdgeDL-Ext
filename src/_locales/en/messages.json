@@ -406,5 +406,121 @@
     "aria2InvalidGid": {
         "message": "aria2 RPC returned an invalid task GID",
         "description": "Error returned when aria2 does not provide a valid task identifier."
+    },
+    "smartInterception": {
+        "message": "Browser detection",
+        "description": "Heading for the browser-layer download detection toggle."
+    },
+    "smartInterceptionEnabledDesc": {
+        "message": "Catch downloads started by Edge",
+        "description": "Description shown when browser download detection is enabled."
+    },
+    "smartInterceptionDisabledDesc": {
+        "message": "Detect link clicks on pages only",
+        "description": "Description shown when browser download detection is off and classic link-click detection is used."
+    },
+    "smartInterceptionUnavailableDesc": {
+        "message": "Unavailable here; using link detection",
+        "description": "Description shown when the browser downloads API is unavailable and EdgeDL falls back to link detection."
+    },
+    "toggleSmartInterception": {
+        "message": "Toggle browser download detection",
+        "description": "Accessible label for the browser download detection toggle."
+    },
+    "smartInterceptionEnabledToast": {
+        "message": "Browser detection enabled",
+        "description": "Confirmation toast shown after enabling browser download detection."
+    },
+    "smartInterceptionDisabledToast": {
+        "message": "Browser detection disabled",
+        "description": "Confirmation toast shown after disabling browser download detection."
+    },
+    "toggleSmartInterceptionFailed": {
+        "message": "Could not change browser detection",
+        "description": "Error toast shown when saving the browser download detection setting fails."
+    },
+    "downloadReady": {
+        "message": "Download ready",
+        "description": "Heading in the download prompt bar and fallback tab."
+    },
+    "openInDownloader": {
+        "message": "Open in $DOWNLOADER$",
+        "description": "Primary action button label for launching the configured default downloader.",
+        "placeholders": {
+            "downloader": {
+                "content": "$1",
+                "example": "1DM"
+            }
+        }
+    },
+    "chooseAnotherDownloader": {
+        "message": "Other",
+        "description": "Secondary button to open the full downloader list."
+    },
+    "useEdgeDownloader": {
+        "message": "Use Edge",
+        "description": "Secondary button to let Microsoft Edge download the file natively."
+    },
+    "dismissDownloadCard": {
+        "message": "Cancel download",
+        "description": "Accessible label and confirmation shown when canceling a download from the prompt bar."
+    },
+    "downloadingInEdge": {
+        "message": "Downloading in Edge",
+        "description": "Confirmation shown after handing a download back to Edge's built-in downloader."
+    },
+    "resumeEdgeDownloadFailed": {
+        "message": "Could not start the download in Edge",
+        "description": "Error shown when handing a download back to Edge's built-in downloader fails."
+    },
+    "handoffExpired": {
+        "message": "This download link is no longer available",
+        "description": "Message shown when a fallback download page has expired or cannot be found."
+    },
+    "closeTab": {
+        "message": "Close tab",
+        "description": "Button to close the fallback download tab."
+    },
+    "handoffPromptMode": {
+        "message": "Confirm before opening",
+        "description": "Heading for the 3-mode setting controlling whether to confirm before opening the downloader."
+    },
+    "handoffModeAuto": {
+        "message": "Auto",
+        "description": "Option label for trying to open directly first and prompting only if blocked."
+    },
+    "handoffModeAlways": {
+        "message": "Always",
+        "description": "Option label for always showing a confirmation bar before opening the downloader."
+    },
+    "handoffModeNever": {
+        "message": "Never",
+        "description": "Option label for always opening directly without showing a confirmation bar."
+    },
+    "handoffModeAutoDesc": {
+        "message": "Open directly; prompt only if blocked",
+        "description": "Helper description shown when the confirmation setting is set to Auto."
+    },
+    "handoffModeAlwaysDesc": {
+        "message": "Always confirm before opening",
+        "description": "Helper description shown when the confirmation setting is set to Always."
+    },
+    "handoffModeNeverDesc": {
+        "message": "Always open directly without prompting",
+        "description": "Helper description shown when the confirmation setting is set to Never."
+    },
+    "handoffModeUpdatedToast": {
+        "message": "Confirm before opening: $MODE$",
+        "description": "Confirmation toast shown after changing the confirmation setting.",
+        "placeholders": {
+            "mode": {
+                "content": "$1",
+                "example": "Auto"
+            }
+        }
+    },
+    "saveHandoffModeFailed": {
+        "message": "Could not save the prompt setting",
+        "description": "Error toast shown when saving the confirmation setting fails."
     }
 }

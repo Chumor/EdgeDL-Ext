@@ -406,5 +406,121 @@
     "aria2InvalidGid": {
         "message": "aria2 RPC 返回的任务 GID 无效",
         "description": "aria2 未返回有效任务标识时的错误。"
+    },
+    "smartInterception": {
+        "message": "浏览器检测",
+        "description": "浏览器层下载检测开关的标题。"
+    },
+    "smartInterceptionEnabledDesc": {
+        "message": "接管 Edge 发起的真实下载",
+        "description": "开启浏览器下载检测时显示的说明。"
+    },
+    "smartInterceptionDisabledDesc": {
+        "message": "仅识别网页中的下载链接",
+        "description": "关闭浏览器下载检测并改用网页链接识别时显示的说明。"
+    },
+    "smartInterceptionUnavailableDesc": {
+        "message": "当前浏览器不支持，已改用链接识别",
+        "description": "浏览器不支持 downloads 接口而自动改用链接识别时显示的说明。"
+    },
+    "toggleSmartInterception": {
+        "message": "切换浏览器下载检测",
+        "description": "浏览器下载检测开关的无障碍标签。"
+    },
+    "smartInterceptionEnabledToast": {
+        "message": "已开启浏览器检测",
+        "description": "开启浏览器下载检测后显示的确认提示。"
+    },
+    "smartInterceptionDisabledToast": {
+        "message": "已关闭浏览器检测",
+        "description": "关闭浏览器下载检测后显示的确认提示。"
+    },
+    "toggleSmartInterceptionFailed": {
+        "message": "切换浏览器检测失败",
+        "description": "保存浏览器下载检测设置失败时显示的错误提示。"
+    },
+    "downloadReady": {
+        "message": "下载已就绪",
+        "description": "下载确认条和独立页面的标题。"
+    },
+    "openInDownloader": {
+        "message": "用 $DOWNLOADER$ 打开",
+        "description": "使用已配置的默认外部下载器打开下载链接的主按钮文案。",
+        "placeholders": {
+            "downloader": {
+                "content": "$1",
+                "example": "1DM"
+            }
+        }
+    },
+    "chooseAnotherDownloader": {
+        "message": "其他",
+        "description": "打开完整下载器选择列表的次按钮文案。"
+    },
+    "useEdgeDownloader": {
+        "message": "使用 Edge",
+        "description": "将下载交回 Edge 内置下载器的次按钮文案。"
+    },
+    "dismissDownloadCard": {
+        "message": "取消下载",
+        "description": "在下载确认条中取消下载的无障碍标签和提示。"
+    },
+    "downloadingInEdge": {
+        "message": "已交由 Edge 下载",
+        "description": "将下载交回 Edge 内置下载器后的确认提示。"
+    },
+    "resumeEdgeDownloadFailed": {
+        "message": "无法交由 Edge 下载",
+        "description": "将下载交回 Edge 内置下载器失败时的错误提示。"
+    },
+    "handoffExpired": {
+        "message": "该下载链接已过期或不可用",
+        "description": "独立下载页面中的链接已过期或不存在时的提示。"
+    },
+    "closeTab": {
+        "message": "关闭标签页",
+        "description": "关闭独立下载标签页的按钮文案。"
+    },
+    "handoffPromptMode": {
+        "message": "唤起前确认",
+        "description": "三档唤起前确认模式设置的标题。"
+    },
+    "handoffModeAuto": {
+        "message": "自动",
+        "description": "优先直接唤起、仅在被拦截时提示的选项标签。"
+    },
+    "handoffModeAlways": {
+        "message": "始终",
+        "description": "每次唤起外部下载器前都显示确认提示的选项标签。"
+    },
+    "handoffModeNever": {
+        "message": "从不",
+        "description": "始终直接唤起且不显示确认提示的选项标签。"
+    },
+    "handoffModeAutoDesc": {
+        "message": "优先直接唤起，被拦截时再提示",
+        "description": "唤起前确认设为自动模式时显示的说明。"
+    },
+    "handoffModeAlwaysDesc": {
+        "message": "每次唤起下载器前都先确认",
+        "description": "唤起前确认设为始终模式时显示的说明。"
+    },
+    "handoffModeNeverDesc": {
+        "message": "始终直接唤起，不显示提示",
+        "description": "唤起前确认设为从不模式时显示的说明。"
+    },
+    "handoffModeUpdatedToast": {
+        "message": "唤起前确认：$MODE$",
+        "description": "修改唤起前确认模式后显示的确认提示。",
+        "placeholders": {
+            "mode": {
+                "content": "$1",
+                "example": "自动"
+            }
+        }
+    },
+    "saveHandoffModeFailed": {
+        "message": "保存确认设置失败",
+        "description": "保存唤起前确认模式失败时显示的错误提示。"
     }
 }
